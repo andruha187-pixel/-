@@ -1,11 +1,13 @@
 """
-Конфигурация бота. Все настройки — из переменных окружения (.env), см.
-.env.example. Ключи не хардкодим.
+Конфигурация бота стратегий. Все настройки — из переменных окружения; ключи не хардкодим.
 
-Бот один: ⏱ поздний вход на 5-минутных рынках Up/Down Polymarket — за ~3 минуты
-до конца окна покупаем сторону, которая уже далеко ушла от страйка (src/late_bot.py).
-Почти всё ниже — только стартовые значения: дальше настройки меняются кнопками в
-Telegram и хранятся в базе.
+Бот торгует четыре стратегии на рынках Up/Down Polymarket (разобраны по кошелькам из сканера и проверены на
+архиве 20.10–09.12):
+  ⚡ Импульс 5m      — сильный ход цены при ещё дешёвой ведущей стороне (0.55–0.72) — покупаем её;
+  ↩️ Откат 5m        — после ралли (два окна вверх, рост продолжается) — DOWN на следующее окно до его открытия;
+  🕓 Фаворит 4h      — за 40–5 мин до конца 4-часового окна сторона далеко от страйка — покупаем по ≤0.97;
+  🔒 Замок 5m        — за 15–6 с до конца исход почти заперт средней ценой (формула Polymarket) — лидер по ≤0.99.
+Всё ниже — только стартовые значения: дальше настройки меняются кнопками в Telegram и хранятся в базе.
 """
 import os
 from dataclasses import dataclass, field
@@ -37,64 +39,93 @@ def _coins(raw: str) -> list:
 
 @dataclass
 class Settings:
-    # --- Монеты ---
-    # ASSETS — какие 5m-рынки бот пишет (все, даже выключенные — для подбора по архивам).
-    # LATE_COINS — по каким ставит стратегия при старте (✅); LATE_LIVE_COINS — какие
-    # сразу 🔴 (реальные ставки, когда бот в 🔴 LIVE; по умолчанию ни одной).
-    # По умолчанию ✅ — BTC, ETH, SOL, XRP, DOGE, BNB (у каждой свои пороги по архиву
-    # 21.10–13.11 — см. LATE_COIN_PRESET), HYPE — давно нет данных.
+    # --- Монеты: окна 5m пишутся по всем ASSETS (архив для подбора), ставки — по монетам стратегий ---
     ASSETS: list = field(default_factory=lambda: _coins(os.getenv("ASSETS", "btc,eth,sol,xrp,bnb,doge,hype")))
-    LATE_COINS: str = os.getenv("LATE_COINS", "btc,eth,sol,xrp,doge,bnb")
-    LATE_LIVE_COINS: str = os.getenv("LATE_LIVE_COINS", "")
+    ASSETS_4H: list = field(default_factory=lambda: _coins(os.getenv("ASSETS_4H", "btc,eth,sol,xrp")))
 
-    # --- Режим ---
-    # true — ни одного реального ордера (общий выключатель, 🔴 Включить LIVE в меню)
+    # --- Режим: true — только тест (реальных ордеров нет ни у одной стратегии); LIVE включается кнопкой ---
     DRY_RUN: bool = _get_bool("DRY_RUN", True)
+    # Дневной стоп реальных ставок (все стратегии вместе), USDC; 0 — без стопа
+    STOP_USDC: float = _get_float("STOP_USDC", 50.0)
+    # Банк для ставок в % — если баланс кошелька не читается (0 — не задан)
+    BANK_USDC: float = _get_float("BANK_USDC", 0.0)
 
-    # --- ⏱ Правило входа (всё — кнопками в ⚙️ Настройках) ---
-    LATE_ENABLED: bool = _get_bool("LATE_ENABLED", True)
-    # Окно входа — секунд до конца окна: с LATE_FROM_SEC до LATE_TO_SEC (3:30 → 3:20)
-    LATE_FROM_SEC: int = _get_int("LATE_FROM_SEC", 210)
-    LATE_TO_SEC: int = _get_int("LATE_TO_SEC", 200)
-    # Цена стороны-лидера (ask)
-    LATE_MIN_PRICE: float = _get_float("LATE_MIN_PRICE", 0.96)
-    LATE_MAX_PRICE: float = _get_float("LATE_MAX_PRICE", 0.97)
-    # Цена Chainlink ушла от страйка не меньше чем на столько процентов…
-    LATE_MIN_DIST_PCT: float = _get_float("LATE_MIN_DIST_PCT", 0.10)
-    # …и не меньше чем на столько ATR (0 — без условия по ATR)
-    LATE_MIN_ATR: float = _get_float("LATE_MIN_ATR", 2.0)
-    # Сумма входа, USDC (но не меньше 5 акций — меньший ордер биржа не берёт)
-    LATE_STAKE_USDC: float = _get_float("LATE_STAKE_USDC", 5.0)
-    # Дневной стоп реальных ставок, USDC (UTC-сутки; 0 — без стопа)
-    LATE_STOP_USDC: float = _get_float("LATE_STOP_USDC", 30.0)
-    # Свои пороги монет по умолчанию (по архиву 21.10–13.11, вход 3:30–3:20 по 0.96–0.97): BTC ⬇️ DOWN ≥0.15%,
-    # SOL ≥2.5 ATR, XRP ≥0.12%, DOGE и BNB — реальные только UP. Ставятся один раз (и в уже работающей базе —
-    # только тем монетам, у которых своё ещё не задано); дальше меняются кнопками. false — не ставить.
-    LATE_COIN_PRESET: bool = _get_bool("LATE_COIN_PRESET", True)
-    # Банк для ставок «% от банка» (у монеты в 🪙), если баланс кошелька прочитать нельзя
-    # (нет ключа или SDK не отдаёт баланс). 0 — не задан: тогда такие монеты ставят общую сумму.
-    LATE_BANK_USDC: float = _get_float("LATE_BANK_USDC", 0.0)
+    # --- ⚡ Импульс 5m ---
+    IMP_ON: bool = _get_bool("IMP_ON", True)
+    IMP_LIVE: bool = _get_bool("IMP_LIVE", False)
+    IMP_COINS: str = os.getenv("IMP_COINS", "btc,eth,bnb,hype")
+    IMP_FROM_SEC: int = _get_int("IMP_FROM_SEC", 220)        # секунд до конца окна: с …
+    IMP_TO_SEC: int = _get_int("IMP_TO_SEC", 60)             # … до
+    IMP_MIN_PRICE: float = _get_float("IMP_MIN_PRICE", 0.55)
+    IMP_MAX_PRICE: float = _get_float("IMP_MAX_PRICE", 0.72)
+    IMP_MIN_ATR: float = _get_float("IMP_MIN_ATR", 1.5)       # отрыв от страйка, ATR
+    IMP_MOM_PCT: float = _get_float("IMP_MOM_PCT", 0.03)      # ход за IMP_MOM_SEC в сторону ставки, %
+    IMP_MOM_SEC: int = _get_int("IMP_MOM_SEC", 20)
+    IMP_STAKE_USDC: float = _get_float("IMP_STAKE_USDC", 5.0)
+    IMP_STAKE_PCT: float = _get_float("IMP_STAKE_PCT", 0.0)   # > 0 — ставка в % банка
 
-    # --- ➕ Докупка на откате (всё — кнопками в ➕ Докупке) ---
-    # После основной ставки цена нашей стороны опустилась до уровня — докупка по нему (каждый уровень —
-    # раз за окно). Тестовая (по стакану) — всегда, пока докупка включена.
-    LATE_ADDON_ON: bool = _get_bool("LATE_ADDON_ON", True)
-    # true — ещё и реальные ордера (если по окну есть реальная основная ставка); false — только тест
-    LATE_ADDON_LIVE: bool = _get_bool("LATE_ADDON_LIVE", False)
-    LATE_ADDON_LEVELS: str = os.getenv("LATE_ADDON_LEVELS", "0.95,0.94,0.93,0.92,0.91,0.90")
-    # Сумма на уровень, USDC (реальная — не меньше 5 акций: меньший ордер биржа не берёт)
-    LATE_ADDON_USDC: float = _get_float("LATE_ADDON_USDC", 1.0)
-    # > 0 — на уровень не $, а столько % от банка (свой банк монеты 🏦, а нет его — общий; банк
-    # неизвестен — LATE_ADDON_USDC). 0 — фиксированная сумма.
-    LATE_ADDON_PCT: float = _get_float("LATE_ADDON_PCT", 0.0)
+    # --- ↩️ Откат после ралли 5m (пре-опен) ---
+    REB_ON: bool = _get_bool("REB_ON", True)
+    REB_LIVE: bool = _get_bool("REB_LIVE", False)
+    REB_COINS: str = os.getenv("REB_COINS", "btc,eth,bnb,doge")
+    REB_MIN_UP_PCT: float = _get_float("REB_MIN_UP_PCT", 0.3)  # текущее окно выше своего страйка не меньше, %
+    REB_FROM_SEC: int = _get_int("REB_FROM_SEC", 240)          # секунд до открытия следующего окна: с …
+    REB_TO_SEC: int = _get_int("REB_TO_SEC", 60)               # … до
+    REB_MAX_PRICE: float = _get_float("REB_MAX_PRICE", 0.52)
+    REB_STAKE_USDC: float = _get_float("REB_STAKE_USDC", 3.0)
+    REB_STAKE_PCT: float = _get_float("REB_STAKE_PCT", 0.0)
 
-    # --- ATR: Wilder по 1-минутным свечам Binance (как в прежних 5m-ботах) ---
+    # --- 🕓 Фаворит 4h ---
+    F4_ON: bool = _get_bool("F4_ON", True)
+    F4_LIVE: bool = _get_bool("F4_LIVE", False)
+    F4_COINS: str = os.getenv("F4_COINS", "btc,eth,sol,xrp")
+    # Ступени «минут до конца : отрыв от страйка, %» — подходит любая
+    F4_TIERS: str = os.getenv("F4_TIERS", "40:1.0,20:0.5,10:0.35")
+    F4_MIN_LEFT_SEC: int = _get_int("F4_MIN_LEFT_SEC", 120)    # позже не входим
+    F4_MIN_PRICE: float = _get_float("F4_MIN_PRICE", 0.85)
+    F4_MAX_PRICE: float = _get_float("F4_MAX_PRICE", 0.97)
+    F4_STAKE_USDC: float = _get_float("F4_STAKE_USDC", 10.0)
+    F4_STAKE_PCT: float = _get_float("F4_STAKE_PCT", 0.0)
+
+    # --- 🔒 Замок 5m (как кошелёк hanbaoji888): последние секунды окна, исход уже почти «заперт» средней ценой ---
+    # Polymarket решает 5m так: средняя Chainlink за последние 60 с окна против средней за 60 с до старта. За
+    # LOCK_FROM_SEC–LOCK_TO_SEC до конца бот считает это сам (большая часть средней уже набрана) и покупает лидера,
+    # если его ask LOCK_MIN_PRICE–LOCK_MAX_PRICE. Это гонка скорости: ордера подписываем заранее, в момент сигнала —
+    # только отправка.
+    LOCK_ON: bool = _get_bool("LOCK_ON", True)
+    LOCK_LIVE: bool = _get_bool("LOCK_LIVE", False)
+    LOCK_COINS: str = os.getenv("LOCK_COINS", "btc,eth")
+    LOCK_FROM_SEC: int = _get_int("LOCK_FROM_SEC", 15)        # секунд до конца окна: с …
+    LOCK_TO_SEC: int = _get_int("LOCK_TO_SEC", 6)             # … до
+    LOCK_MIN_PRICE: float = _get_float("LOCK_MIN_PRICE", 0.95)
+    LOCK_MAX_PRICE: float = _get_float("LOCK_MAX_PRICE", 0.99)  # он же потолок предподписанного ордера
+    LOCK_MIN_GAP_PCT: float = _get_float("LOCK_MIN_GAP_PCT", 0.0)  # прогноз итога дальше от страйка хотя бы на, %
+    LOCK_STAKE_USDC: float = _get_float("LOCK_STAKE_USDC", 5.0)    # меньше 5 акций биржа не берёт → не меньше ~$5
+    LOCK_STAKE_PCT: float = _get_float("LOCK_STAKE_PCT", 0.0)
+    LOCK_MAX_TRIES: int = _get_int("LOCK_MAX_TRIES", 3)       # попыток купить за окно (не исполнилось — снова)
+    LOCK_PRESIGN: bool = _get_bool("LOCK_PRESIGN", True)      # подписывать ордера заранее
+    LOCK_PRESIGN_LEAD_SEC: int = _get_int("LOCK_PRESIGN_LEAD_SEC", 30)  # за столько с до участка входа
+    LOCK_WARM_SEC: int = _get_int("LOCK_WARM_SEC", 4)         # «разогреть» соединение с биржей за столько с (0 — нет)
+    LOCK_POLL_MS: int = _get_int("LOCK_POLL_MS", 50)          # опрос на участке входа (плюс сразу по каждому изменению стакана)
+    LOCK_CL_MAX_AGE_SEC: float = _get_float("LOCK_CL_MAX_AGE_SEC", 3.0)   # цена Chainlink не старше
+    LOCK_BOOK_MAX_AGE_MS: int = _get_int("LOCK_BOOK_MAX_AGE_MS", 30000)   # стакан без обновлений не дольше (как у других)
+
+    # --- 🔁 Запись (архив для разбора): путь 5m всех монет, стакан следующего окна до открытия, путь 4h ---
+    REC_FROM_SEC: int = _get_int("REC_FROM_SEC", 270)
+    REC_TO_SEC: int = _get_int("REC_TO_SEC", 5)
+    REC_STEP_SEC: float = _get_float("REC_STEP_SEC", 2.0)
+    REC_PRE_SEC: int = _get_int("REC_PRE_SEC", 250)            # стакан следующего окна — за столько с до открытия
+    REC4H_FROM_SEC: int = _get_int("REC4H_FROM_SEC", 2700)     # путь 4h — за 45 мин до конца
+    REC4H_STEP_SEC: float = _get_float("REC4H_STEP_SEC", 10.0)
+    REC_KEEP_DAYS: int = _get_int("REC_KEEP_DAYS", 21)
+
+    # --- ATR: Wilder по 1-минутным свечам Binance ---
     ATR_PERIOD: int = _get_int("ATR_PERIOD", 7)
     ATR_REFRESH_SEC: float = _get_float("ATR_REFRESH_SEC", 10.0)
     BINANCE_BASE_URL: str = os.getenv("BINANCE_BASE_URL", "https://api.binance.com")
     BINANCE_FUTURES_URL: str = os.getenv("BINANCE_FUTURES_URL", "https://fapi.binance.com")
 
-    # --- Цена Chainlink (по ней Polymarket решает исход): страйк и текущая цена ---
+    # --- Цена Chainlink (по ней Polymarket решает исход 5m) ---
     CHAINLINK_MAX_AGE_SEC: float = _get_float("CHAINLINK_MAX_AGE_SEC", 5.0)
     CHAINLINK_USE_POLYBOLT: bool = _get_bool("CHAINLINK_USE_POLYBOLT", True)
     CHAINLINK_POLYBOLT_URL: str = os.getenv("CHAINLINK_POLYBOLT_URL", "wss://ws-live-v2.polymarket.com/ws")
@@ -111,14 +142,9 @@ class Settings:
     POLY_PRIVATE_KEY: str = os.getenv("POLY_PRIVATE_KEY", "")
     POLY_FUNDER_ADDRESS: str = os.getenv("POLY_FUNDER_ADDRESS", "")
     USE_LIVE_BOOK_STREAM: bool = _get_bool("USE_LIVE_BOOK_STREAM", True)
-    FEE_RATE: float = _get_float("FEE_RATE", 0.07)
-
-    # --- 🔁 Запись окон (все монеты): путь цены для подбора времени и монет по архивам ---
-    # с REC_FROM_SEC до REC_TO_SEC секунд до конца, каждые REC_STEP_SEC секунд
-    REC_FROM_SEC: int = _get_int("REC_FROM_SEC", 270)
-    REC_TO_SEC: int = _get_int("REC_TO_SEC", 5)
-    REC_STEP_SEC: float = _get_float("REC_STEP_SEC", 2.0)
-    REC_KEEP_DAYS: int = _get_int("REC_KEEP_DAYS", 14)
+    # Комиссия тейкера на акцию: rate × p × (1 − p); BTC 5m/15m — своя ставка
+    FEE_BTC_5M: float = _get_float("FEE_BTC_5M", 0.05)
+    FEE_OTHER: float = _get_float("FEE_OTHER", 0.01)
 
     # --- Telegram ---
     TELEGRAM_BOT_TOKEN: str = os.getenv("TELEGRAM_BOT_TOKEN", "")
@@ -126,8 +152,8 @@ class Settings:
 
     # --- База и отчёты ---
     DB_PATH: str = os.getenv("DB_PATH", "data/bot.db")
-    REPORT_INTERVAL_HOURS: float = _get_float("REPORT_INTERVAL_HOURS", 4.0)
     REPORTS_DIR: str = os.getenv("REPORTS_DIR", "data/reports")
+    REPORT_HOUR_UTC: int = _get_int("REPORT_HOUR_UTC", 6)      # итог за сутки — раз в день в этот час
 
 
 settings = Settings()
