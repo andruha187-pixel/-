@@ -2,7 +2,7 @@
 Телеграм: кнопочное меню бота стратегий и уведомления.
 
 /menu — главный экран: режим, по каждой стратегии — вкл/выкл, 🧪/🔴, монеты, ставка, итог за сегодня.
-  ⚡ Импульс / ↩️ Откат / 🕓 Фаворит 4h / 🔒 Замок — экран стратегии: вкл/выкл, 🧪 тест / 🔴 реально (с подтверждением),
+  ⚡ Импульс / ↩️ Откат / 🕓 Фаворит 4h / 🔒 Замок / 👣 След — экран стратегии: вкл/выкл, 🧪 тест / 🔴 реально (с подтверждением),
      монеты (нажатие — вкл/выкл), ставка ($ или % банка), параметры правила (✏️ — своё значение сообщением),
      итоги, почему не было ставок.
   📊 Статистика · 📤 Файлы (ставки, окна 5m с путём и стаканом до открытия, окна 4h) · ⚙️ Общие (стоп, банк)
@@ -26,7 +26,8 @@ _app: Application | None = None
 TG_TEXT_LIMIT = 4096
 _await: dict = {"kind": None}
 BACK = Btn("◀️ Назад", callback_data="m")
-STAKE_PRESETS = {"imp": (3, 5, 10, 20), "reb": (2, 3, 5, 10), "f4": (5, 10, 20, 50), "lock": (5, 10, 20, 50)}
+STAKE_PRESETS = {"imp": (3, 5, 10, 20), "reb": (2, 3, 5, 10), "f4": (5, 10, 20, 50), "lock": (5, 10, 20, 50),
+                 "follow": (5, 10, 20, 50)}
 STOP_PRESETS = (0, 25, 50, 100)
 
 # Что показал архив 20.10–09.12 (ставка $1, комиссия тейкера учтена) — для экранов стратегий
@@ -46,6 +47,10 @@ BACKTEST = {
             "периода в плюсе (входы по 0.99 — 1% от всех и почти без выгоды); BTC +1.6%, ETH +0.9%, SOL +1.5%; XRP, BNB, DOGE, HYPE — в минусе. Главное — скорость: "
             "если входить на 2 с позже, купить удаётся лишь в 29% случаев и уже в минус. Поэтому ордера подписаны "
             "заранее, а тест пишет, держится ли цена через 0.5 и 1 с. Проверять — реальными ставками по $5.",
+    "follow": "Его 536 сделок 02–09.12 выиграли все. Если купить ту же сторону после его первого входа в рынке: через "
+              "1 с — можно в 46% рынков (~22 в день), средняя цена 0.970, +3.5% на ставку; через 3 с — 30%, +2.8%; "
+              "через 5 с — 20%, +3.4%. Держится, пока он не ошибается (при 0.97 один проигрыш съедает ~33 выигрыша). "
+              "Сколько сделок его почерка делает не он — покажет проверка по его истории.",
 }
 
 
@@ -140,6 +145,8 @@ PARAMS = {
     "reb": (("win", "⏱ Окно"), ("up", "📈 Порог %"), ("pmax", "💲 Цена ≤")),
     "f4": (("tiers", "📶 Ступени"), ("price", "💲 Цена"), ("minleft", "⏱ Не позже")),
     "lock": (("win", "⏱ Окно"), ("price", "💲 Цена"), ("gap", "📏 Зазор"), ("tries", "🔁 Попытки")),
+    "follow": (("win", "⏱ Окно"), ("price", "💲 Цена"), ("sizes", "📦 Размеры"), ("lead", "🧭 Лидер"),
+               ("tf", "🕐 Рынки")),
 }
 PROMPTS = {
     ("imp", "win"): "✏️ Участок входа ⚡ — секунд до конца окна 5m: «3:40-1:00» или «220-60».",
@@ -158,6 +165,12 @@ PROMPTS = {
                      "«0.002» (0 — без условия; на архиве с 0.002 — меньше ставок, проигрышей чуть реже).",
     ("lock", "tries"): "✏️ Попыток купить 🔒 за окно, если ордер не исполнился (1–5). Столько ордеров и подписываем заранее "
                        "на каждую сторону.",
+    ("follow", "win"): "✏️ Где ловить его сделки — секунд до конца окна: «62-5» (у него 7–60, чаще ~42).",
+    ("follow", "price"): "✏️ Цена 👣: «0.95-0.99» — и его сделки, и наша покупка (верх — потолок нашего ордера).",
+    ("follow", "sizes"): "✏️ Размеры его почерка: «авто» — бот сам берёт их из его последних сделок и обновляет, если он "
+                         "сменит сумму (по умолчанию); или свой список через запятую «50,75,80,120» — N акций или на $N.",
+    ("follow", "lead"): "✏️ Только если его сторона = лидер по формуле Polymarket: «да» или «нет».",
+    ("follow", "tf"): "✏️ Рынки: «5m,15m», «5m» или «15m».",
     ("all", "usd"): "✏️ Ставка в $ — например «5» (от 1 до 1000). Реальная — не меньше 5 акций.",
     ("all", "pct"): "✏️ Ставка в % банка — например «2» (от 0.1 до 100). Банк — баланс кошелька, а если не "
                     "читается — заданный в ⚙️ Общих; неизвестен — фиксированная $.",
@@ -178,6 +191,9 @@ def _current(p: str, kind: str) -> str:
         ("f4", "minleft"): S.mmss(g("f4_min_left")),
         ("lock", "win"): f"{g('lock_from')}–{g('lock_to')} с", ("lock", "price"): f"{g('lock_pmin'):.2f}–{g('lock_pmax'):.2f}",
         ("lock", "gap"): f"{g('lock_gap'):g}%" if g("lock_gap") else "без условия", ("lock", "tries"): f"{g('lock_tries')}",
+        ("follow", "win"): f"{g('follow_from')}–{g('follow_to')} с",
+        ("follow", "price"): f"{g('follow_pmin'):.2f}–{g('follow_pmax'):.2f}", ("follow", "sizes"): _follow_sizes(),
+        ("follow", "lead"): "да" if g("follow_lead") else "нет", ("follow", "tf"): str(g("follow_tf")),
         ("g", "stop"): f"−${g('stop'):g}" if g("stop") else "без стопа",
         ("g", "bank"): f"${g('bank_manual'):g}" if g("bank_manual") else "не задан",
     }.get((p, kind), S.stake_text(p) if kind in ("usd", "pct") and p in S.META else "")
@@ -208,6 +224,9 @@ def strat_text(p: str, head: str = "") -> str:
         from src import presign
         lines.append("Предподпись ордеров: " + presign.status_text(settings.LOCK_PRESIGN))
         lines += S.lock_lines()
+    if p == "follow":
+        from src import follow
+        lines += follow.lines()
     w = S.why_lines(p)
     if w:
         lines += ["Окна без ставки (с запуска, главные причины):"] + w
@@ -290,6 +309,11 @@ def parse_secs(text: str) -> list[int]:
     return out
 
 
+def _follow_sizes() -> str:
+    from src import follow
+    return follow.sizes_text()
+
+
 def apply_input(p: str, kind: str, text: str) -> str:
     rs = runtime_state
     if kind == "usd":
@@ -322,6 +346,38 @@ def apply_input(p: str, kind: str, text: str) -> str:
         rs.set("lock_from", hi)
         rs.set("lock_to", lo)
         return f"✅ Участок входа 🔒: {hi}–{lo} с до конца."
+    if p == "follow" and kind == "win":
+        secs = parse_secs(text)
+        if len(secs) != 2:
+            raise ValueError("нужно два числа секунд — например «62-5»")
+        hi, lo = max(secs), min(secs)
+        if not (1 <= lo < hi <= 300):
+            raise ValueError("секунды от 1 до 300")
+        rs.set("follow_from", hi)
+        rs.set("follow_to", lo)
+        return f"✅ 👣 ловит его сделки за {hi}–{lo} с до конца."
+    if p == "follow" and kind == "sizes":
+        if text.strip().lower() in ("авто", "auto", "а"):
+            rs.set("follow_auto", True)
+            return f"✅ Размеры 👣 — авто (сейчас: {_follow_sizes()})."
+        vals = [float(x) for x in text.replace(";", ",").replace(" ", ",").split(",") if x.strip()]
+        if not vals or any(v <= 0 or v > 100000 for v in vals):
+            raise ValueError("нужны положительные числа через запятую")
+        rs.set("follow_sizes", ",".join(f"{v:g}" for v in vals))
+        rs.set("follow_auto", False)
+        return f"✅ Размеры его почерка (вручную, авто выключено): {rs.get('follow_sizes')}."
+    if p == "follow" and kind == "lead":
+        t = text.strip().lower()
+        if t not in ("да", "нет", "yes", "no", "1", "0", "вкл", "выкл"):
+            raise ValueError("ответь «да» или «нет»")
+        rs.set("follow_lead", t in ("да", "yes", "1", "вкл"))
+        return "✅ 👣: " + ("только когда его сторона — лидер по формуле." if rs.get("follow_lead") else "без условия лидера.")
+    if p == "follow" and kind == "tf":
+        got = [x.strip() for x in text.replace(" ", ",").split(",") if x.strip()]
+        if not got or any(x not in ("5m", "15m") for x in got):
+            raise ValueError("«5m,15m», «5m» или «15m»")
+        rs.set("follow_tf", ",".join(sorted(set(got), key=("5m", "15m").index)))
+        return f"✅ 👣 рынки: {rs.get('follow_tf')}."
     if p == "lock" and kind == "gap":
         rs.set("lock_gap", parse_number(text.replace("%", ""), 0, 1))
         return "✅ Зазор 🔒: " + (f"≥{rs.get('lock_gap'):g}%." if rs.get("lock_gap") else "без условия.")
@@ -329,7 +385,7 @@ def apply_input(p: str, kind: str, text: str) -> str:
         v = parse_number(text, 1, 5, allow_off=False)
         rs.set("lock_tries", int(v))
         return f"✅ Попыток 🔒 за окно: {rs.get('lock_tries')}."
-    if kind == "price" and p in ("imp", "f4", "lock"):
+    if kind == "price" and p in ("imp", "f4", "lock", "follow"):
         a, b = parse_range(text, *rs.PRICE_LIMITS)
         rs.set(f"{p}_pmin", a)
         rs.set(f"{p}_pmax", b)
@@ -451,7 +507,12 @@ def stats_text() -> str:
             lines.append("  " + S.stats_line("Реальные сегодня", S.trade_stats(day, True, p)))
         if p == "lock":
             lines += ["  " + x for x in S.lock_lines()]
-    lines += ["", windows.status_line()]
+        if p == "follow":
+            from src import follow
+            lines += ["  " + x for x in follow.lines()]
+    from src import fastfeed, hf
+    lines += ["", windows.status_line(), fastfeed.status_line()
+              + f"; записано концов окон BTC за сутки: {hf.storage.hf_count(time.time() - 86400)}"]
     return "\n".join(lines)
 
 

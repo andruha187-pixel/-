@@ -7,6 +7,10 @@ SQLite-хранилище бота стратегий:
   windows4h    — окна 4h: страйк, путь за последние 45 мин [секунд до конца, ask UP, ask DOWN, цена, bid UP, bid DOWN]
                  и исход;
   trades       — ставки всех стратегий (тестовые и реальные), одна на окно и стратегию;
+  follow_signals / follow_his — 👣 След: сигналы «его почерка» из потока сделок и его настоящие сделки из публичной
+                 истории (кто есть кто, задержка истории, какие его сделки бот пропустил);
+  hf_windows   — последние 75 с окон BTC каждые 0.2 с: цены Binance/фьючерсов/Coinbase, Chainlink, стакан и все
+                 сделки рынка (для разбора, откуда берёт данные hanbaoji888);
   lock_attempts — каждая попытка входа 🔒 Замка: тест/реально, предподписанный ордер или обычный, задержка ответа
                  биржи, исполнилось ли и по какой цене, ask через 0.5 и 1 с после сигнала (держится ли цена).
 В windows ещё k_twap / end_twap — средняя Chainlink за 60 с до старта и за последние 60 с окна (по ним Polymarket
@@ -117,6 +121,58 @@ CREATE TABLE IF NOT EXISTS lock_attempts (
     ask_after_1 REAL
 );
 CREATE INDEX IF NOT EXISTS idx_lock_ts ON lock_attempts(ts);
+
+CREATE TABLE IF NOT EXISTS follow_signals (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    ts REAL NOT NULL,
+    trade_ts REAL,
+    asset TEXT,
+    tf TEXT,
+    start_ts INTEGER,
+    side TEXT,
+    token_id TEXT,
+    price REAL,
+    size REAL,
+    t_left REAL,
+    leader TEXT,
+    gap_pct REAL,
+    ask REAL,
+    action TEXT,
+    trade_id INTEGER,
+    confirmed INTEGER,
+    his_id INTEGER
+);
+CREATE INDEX IF NOT EXISTS idx_follow_sig_ts ON follow_signals(ts);
+
+CREATE TABLE IF NOT EXISTS follow_his (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    trade_ts REAL NOT NULL,
+    seen_ts REAL,
+    delay_sec REAL,
+    asset TEXT,
+    tf TEXT,
+    start_ts INTEGER,
+    slug TEXT,
+    side TEXT,
+    token_id TEXT,
+    price REAL,
+    size REAL,
+    tx TEXT,
+    t_left REAL,
+    signal_id INTEGER,
+    UNIQUE(tx, token_id, size, price, trade_ts)
+);
+CREATE INDEX IF NOT EXISTS idx_follow_his_ts ON follow_his(trade_ts);
+
+CREATE TABLE IF NOT EXISTS hf_windows (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    asset TEXT NOT NULL,
+    tf TEXT NOT NULL,
+    start_ts INTEGER NOT NULL,
+    path TEXT,
+    trades TEXT,
+    UNIQUE(asset, tf, start_ts)
+);
 """
 
 # Колонки, добавленные после первой версии: у базы со старой схемой — ALTER TABLE при запуске
@@ -139,7 +195,8 @@ def _conn():
 DB_WAS_NEW = False
 # (чужой файл, наш файл, почему) — если по DB_PATH лежала база другого бота и мы завели свою рядом; иначе None
 DB_SWITCHED: tuple | None = None
-_OUR_TABLES = {"bot_settings", "windows", "windows4h", "trades", "lock_attempts"}
+_OUR_TABLES = {"bot_settings", "windows", "windows4h", "trades", "lock_attempts", "follow_signals", "follow_his",
+               "hf_windows"}
 ALT_DB_NAMES = ("strategies_bot.db", "strategies_bot_2.db", "strategies_bot_3.db")
 
 
@@ -148,7 +205,9 @@ def _required() -> dict[str, set]:
     later = {t: {c for c, _typ in cols} for t, cols in _MIGRATIONS.items()}
     return {"bot_settings": {"key", "value"},
             "windows": set(WINDOW_COLUMNS) - later.get("windows", set()),
-            "windows4h": set(W4_COLUMNS), "trades": set(TRADE_COLUMNS), "lock_attempts": set(LOCK_COLUMNS)}
+            "windows4h": set(W4_COLUMNS), "trades": set(TRADE_COLUMNS), "lock_attempts": set(LOCK_COLUMNS),
+            "follow_signals": set(FSIG_COLUMNS), "follow_his": set(FHIS_COLUMNS),
+            "hf_windows": {"asset", "tf", "start_ts", "path", "trades"}}
 
 
 def foreign_reason(path: str) -> str | None:
@@ -380,9 +439,14 @@ def trade_settle(trade_id: int, outcome: str, pnl_usdc: float) -> bool:
         return cur.rowcount > 0
 
 
+_GROUP = {"follow": ("follow", "follow15")}     # 👣: ставки окон 5m и 15m — одна стратегия на экране
+
+
 def trades_since(since_ts: int, strategy: str | None = None) -> list[dict]:
     if strategy:
-        return _rows("ts >= ? AND strategy = ? ORDER BY ts", [int(since_ts), strategy])
+        names = _GROUP.get(strategy, (strategy,))
+        return _rows(f"ts >= ? AND strategy IN ({', '.join('?' for _ in names)}) ORDER BY ts",
+                     [int(since_ts), *names])
     return _rows("ts >= ? ORDER BY ts", [int(since_ts)])
 
 
@@ -441,3 +505,102 @@ def lock_attempts_export(since_ts: float = 0) -> list[tuple]:
     with _conn() as conn:
         return conn.execute(f"SELECT {', '.join(LOCK_COLUMNS)} FROM lock_attempts WHERE ts >= ? ORDER BY ts",
                             (float(since_ts),)).fetchall()
+
+
+# ------------------------------------------------------- 👣 След ----
+
+FSIG_COLUMNS = ["id", "ts", "trade_ts", "asset", "tf", "start_ts", "side", "token_id", "price", "size", "t_left", "leader",
+                "gap_pct", "ask", "action", "trade_id", "confirmed", "his_id"]
+FHIS_COLUMNS = ["id", "trade_ts", "seen_ts", "delay_sec", "asset", "tf", "start_ts", "slug", "side", "token_id", "price",
+                "size", "tx", "t_left", "signal_id"]
+
+
+def _insert(table: str, allowed: list, f: dict, ignore: bool = False) -> int | None:
+    bad = set(f) - set(allowed) - {"id"}
+    if bad:
+        raise ValueError(f"неизвестные поля: {bad}")
+    cols = sorted(f)
+    verb = "INSERT OR IGNORE" if ignore else "INSERT"
+    with _conn() as conn:
+        cur = conn.execute(f"{verb} INTO {table} ({', '.join(cols)}) VALUES ({', '.join('?' for _ in cols)})",
+                           [f[c] for c in cols])
+        return int(cur.lastrowid) if cur.rowcount else None
+
+
+def _update(table: str, allowed: list, row_id: int, f: dict) -> None:
+    bad = set(f) - set(allowed) - {"id"}
+    if bad:
+        raise ValueError(f"неизвестные поля: {bad}")
+    if not f:
+        return
+    cols = sorted(f)
+    with _conn() as conn:
+        conn.execute(f"UPDATE {table} SET {', '.join(f'{c} = ?' for c in cols)} WHERE id = ?",
+                     [f[c] for c in cols] + [int(row_id)])
+
+
+def fsig_log(**f) -> int:
+    return _insert("follow_signals", FSIG_COLUMNS, f)
+
+
+def fsig_update(row_id: int, **f) -> None:
+    _update("follow_signals", FSIG_COLUMNS, row_id, f)
+
+
+def fsig_rows(since_ts: float = 0, until_ts: float | None = None, where: str = "", args: tuple = ()) -> list[dict]:
+    q = f"SELECT {', '.join(FSIG_COLUMNS)} FROM follow_signals WHERE ts >= ?"
+    a: list = [float(since_ts)]
+    if until_ts is not None:
+        q += " AND ts < ?"
+        a.append(float(until_ts))
+    if where:
+        q += " AND " + where
+        a += list(args)
+    with _conn() as conn:
+        return [dict(zip(FSIG_COLUMNS, r)) for r in conn.execute(q + " ORDER BY ts", a).fetchall()]
+
+
+def fhis_add(**f) -> int | None:
+    """Его сделка из публичной истории; уже была — None."""
+    return _insert("follow_his", FHIS_COLUMNS, f, ignore=True)
+
+
+def fhis_update(row_id: int, **f) -> None:
+    _update("follow_his", FHIS_COLUMNS, row_id, f)
+
+
+def fhis_rows(since_ts: float = 0, until_ts: float | None = None) -> list[dict]:
+    q = f"SELECT {', '.join(FHIS_COLUMNS)} FROM follow_his WHERE trade_ts >= ?"
+    a: list = [float(since_ts)]
+    if until_ts is not None:
+        q += " AND trade_ts < ?"
+        a.append(float(until_ts))
+    with _conn() as conn:
+        return [dict(zip(FHIS_COLUMNS, r)) for r in conn.execute(q + " ORDER BY trade_ts", a).fetchall()]
+
+
+def follow_export(table: str, since_ts: float = 0) -> list[tuple]:
+    cols, tcol = (FSIG_COLUMNS, "ts") if table == "follow_signals" else (FHIS_COLUMNS, "trade_ts")
+    with _conn() as conn:
+        return conn.execute(f"SELECT {', '.join(cols)} FROM {table} WHERE {tcol} >= ? ORDER BY {tcol}",
+                            (float(since_ts),)).fetchall()
+
+
+# ------------------------------------------- высокочастотная запись ----
+
+def hf_save(asset: str, tf: str, start_ts: int, path: str, trades: str) -> None:
+    with _conn() as conn:
+        conn.execute("INSERT OR REPLACE INTO hf_windows (asset, tf, start_ts, path, trades) VALUES (?, ?, ?, ?, ?)",
+                     (asset, tf, int(start_ts), path, trades))
+
+
+def hf_rows(since_ts: float = 0) -> list[dict]:
+    with _conn() as conn:
+        rows = conn.execute("SELECT asset, tf, start_ts, path, trades FROM hf_windows WHERE start_ts >= ? "
+                            "ORDER BY start_ts, tf", (int(since_ts),)).fetchall()
+    return [dict(zip(("asset", "tf", "start_ts", "path", "trades"), r)) for r in rows]
+
+
+def hf_count(since_ts: float = 0) -> int:
+    with _conn() as conn:
+        return int(conn.execute("SELECT COUNT(*) FROM hf_windows WHERE start_ts >= ?", (int(since_ts),)).fetchone()[0])

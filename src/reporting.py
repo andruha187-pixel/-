@@ -7,6 +7,10 @@
                        объём ask UP, объём ask DOWN] и исходы; части до ~40 МБ;
     *_windows4h.csv  — окна 4h: страйк, путь за последние 45 мин [секунд до конца, ask UP, ask DOWN, цена, bid UP,
                        bid DOWN], исход;
+    *_follow_signals.csv / *_follow_his.csv — 👣: сигналы его почерка из потока (он/не он, ставка) и его сделки из
+                       публичной истории (задержка истории, поймал ли бот);
+    *_hf_btc.zip     — последние 75 с окон BTC 5m/15m за сутки, каждые 0.2 с: Binance спот/фьючерсы, Coinbase,
+                       Chainlink, стакан + все сделки рынка с мс (разбор источника данных hanbaoji888);
     *_lock_attempts.csv — попытки 🔒 Замка: тест/реально, готовый ордер или обычный, задержка ответа биржи (мс),
                        от сигнала (мс), исполнилось ли и почём, ask лидера через 0.5 и 1 с после сигнала.
   Раз в сутки (в REPORT_HOUR_UTC) — итог за прошедшие сутки по стратегиям и файл ставок за них.
@@ -87,6 +91,16 @@ def build_files(since_ts: int = 0, now: float | None = None) -> list[tuple[str, 
     w4 = storage.w4_export(since_ts)
     if w4:
         files.append((_write(f"{base}_windows4h.csv", _csv_bytes(storage.W4_COLUMNS, w4)), f"🕓 Окна 4h: {len(w4)}"))
+    from src import hf
+    got = hf.export_zip(max(since_ts, now - DAY))
+    if got:
+        data, n = got
+        files.append((_write(f"{base}_hf_btc.zip", data), f"⏱ Концы окон BTC каждые 0.2 с (сутки): {n} окон"))
+    for table, title in (("follow_signals", "👣 Сигналы его почерка"), ("follow_his", "👣 Его сделки из истории")):
+        rows = storage.follow_export(table, since_ts)
+        if rows:
+            cols = storage.FSIG_COLUMNS if table == "follow_signals" else storage.FHIS_COLUMNS
+            files.append((_write(f"{base}_{table}.csv", _csv_bytes(cols, rows)), f"{title}: {len(rows)}"))
     la = storage.lock_attempts_export(since_ts)
     if la:
         files.append((_write(f"{base}_lock_attempts.csv", _csv_bytes(storage.LOCK_COLUMNS, la)),
@@ -122,6 +136,9 @@ def day_summary(day: int) -> str:
             lines.append(S.stats_line(f"{S.META[p]['short']} реальные", r_day))
         if p == "lock":
             lines += ["  " + x for x in S.lock_lines(day, day + DAY)]
+        if p == "follow":
+            from src import follow
+            lines += ["  " + x for x in follow.lines(day, day + DAY)]
     return "\n".join(lines)
 
 

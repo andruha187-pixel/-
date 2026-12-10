@@ -45,6 +45,21 @@ WATCHDOG_MIN_INTERVAL_MS = 30000  # не чаще раза в 30 с
 _listeners: list = []
 
 
+_trade_listeners: list = []
+
+
+def add_trade_listener(fn) -> None:
+    """Слушатель сделок: fn(msg, recv_ms) на каждое last_trade_price по подписанным токенам (цена, размер, сторона,
+    время биржи; без кошелька). Нужен 👣 Следу."""
+    if fn not in _trade_listeners:
+        _trade_listeners.append(fn)
+
+
+def remove_trade_listener(fn) -> None:
+    if fn in _trade_listeners:
+        _trade_listeners.remove(fn)
+
+
 def add_listener(fn) -> None:
     if fn not in _listeners:
         _listeners.append(fn)
@@ -273,6 +288,13 @@ def _handle_message(msg: dict, recv_ms: int | None = None) -> None:
         new_tick = msg.get("new_tick_size")
         if asset in _books and new_tick:
             _books[asset]["tick_size"] = float(new_tick)
+    elif event_type == "last_trade_price" and _trade_listeners:
+        recv = now_ms() if recv_ms is None else recv_ms
+        for fn in list(_trade_listeners):
+            try:
+                fn(msg, recv)
+            except Exception as exc:  # noqa: BLE001
+                log.debug("Слушатель сделок упал: %s", exc)
     if touched and _listeners:
         recv = now_ms() if recv_ms is None else recv_ms
         server = _server_ms(msg)

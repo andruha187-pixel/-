@@ -37,8 +37,10 @@ META = {
     "reb": {"name": "↩️ Откат 5m", "short": "↩️ Откат", "tf": "5m"},
     "f4": {"name": "🕓 Фаворит 4h", "short": "🕓 Фаворит 4h", "tf": "4h"},
     "lock": {"name": "🔒 Замок 5m", "short": "🔒 Замок", "tf": "5m"},
+    "follow": {"name": "👣 След 5m/15m", "short": "👣 След", "tf": "5m"},
+    "follow15": {"name": "👣 След 15m", "short": "👣 След 15m", "tf": "15m"},   # ставки 👣 по окнам 15m
 }
-ORDER = ("imp", "reb", "f4", "lock")
+ORDER = ("imp", "reb", "f4", "lock", "follow")
 MIN_ORDER_SHARES = 5.0        # меньше 5 акций биржа ордер не берёт
 MIN_TRADE_USDC = 1.0          # тестовая покупка меньше — «мало объёма», пробуем дальше
 PRICE_SLIP = 0.01             # потолок — ask + 1¢, но не выше верхней границы цены стратегии
@@ -74,6 +76,9 @@ _clock = time.time                             # часы 🔒 в реально
 
 
 def reset() -> None:
+    from src import follow, hf
+    follow.reset()
+    hf.reset()
     _k_cache.clear()
     _presign_started.clear()
     _live_ok.clear()
@@ -115,6 +120,8 @@ def price_range(p: str) -> tuple[float, float]:
         return 0.01, float(_rs("reb_pmax"))
     if p == "lock":
         return float(_rs("lock_pmin")), float(_rs("lock_pmax"))
+    if p in ("follow", "follow15"):
+        return float(_rs("follow_pmin")), float(_rs("follow_pmax"))
     return float(_rs("f4_pmin")), float(_rs("f4_pmax"))
 
 
@@ -156,6 +163,12 @@ def rule_text(p: str) -> str:
         return (f"за {mmss(_rs('reb_from'))}–{mmss(_rs('reb_to'))} до открытия следующего окна: текущее окно "
                 f"≥+{_rs('reb_up'):g}% от страйка, цена выше, чем минуту назад, прошлое окно UP → DOWN следующего "
                 f"окна по ≤{_rs('reb_pmax'):.2f}")
+    if p == "follow":
+        return (f"сделка «почерка» кошелька hanbaoji888 в потоке рынка ({', '.join(sorted(_follow_tfs()))}): покупка "
+                f"{_rs('follow_pmin'):.2f}–{_rs('follow_pmax'):.2f} размером {_follow_sizes_text()} (акций или $) за "
+                f"{_rs('follow_from')}–{_rs('follow_to')} с до конца"
+                + (", сторона = лидер по формуле" if _rs("follow_lead") else "")
+                + f" → та же сторона по ≤{_rs('follow_pmax'):.2f}, одна ставка на окно")
     if p == "lock":
         gap = float(_rs("lock_gap"))
         return (f"за {_rs('lock_from')}–{_rs('lock_to')} с до конца: лидер по формуле Polymarket (средняя Chainlink за "
@@ -656,6 +669,15 @@ def tick(now: float | None = None) -> int:
 
 # ------------------------------------------------------------ 🔒 Замок ----
 
+def _follow_sizes_text() -> str:
+    from src import follow
+    return follow.sizes_text()
+
+
+def _follow_tfs() -> set:
+    return {x.strip() for x in str(_rs("follow_tf") or "").split(",") if x.strip()}
+
+
 def lock_k(asset: str, start: int) -> float | None:
     """Страйк окна по формуле Polymarket — средняя Chainlink за 60 с до старта. Посчитанный запоминаем."""
     key = (asset, int(start))
@@ -1102,6 +1124,14 @@ async def _official(t: dict, now: float, cache: dict) -> str | None:
         return cache[key]
     if t["tf"] == "4h":
         o = await windows.outcome4(t["asset"], t["start_ts"], t["slug"]) if now - t["end_ts"] >= SETTLE_LAG_SEC else None
+    elif t["tf"] == "15m":            # своих окон 15m в базе нет (у них тот же старт, что у 5m) — только по Gamma
+        o = None
+        if now - t["end_ts"] >= SETTLE_LAG_SEC:
+            try:
+                o = await market_discovery.get_resolution(t["slug"])
+            except Exception:  # noqa: BLE001
+                o = None
+            await asyncio.sleep(0.2)
     else:
         o = storage.window_outcome(t["asset"], t["start_ts"])
         if o is None and now - t["end_ts"] >= SETTLE_LAG_SEC:
@@ -1192,7 +1222,9 @@ async def run_forever() -> None:
     """Тик раз в секунду: окна (запись, рынки, исходы) и стратегии; отдельно — исходы и итоги (запросы к Gamma) и
     быстрый цикл 🔒 Замка (на его участке входа — каждые LOCK_POLL_MS мс)."""
     await asyncio.sleep(3)
-    await asyncio.gather(_tick_loop(), _settle_loop(), _lock_loop())
+    from src import fastfeed, follow, hf
+    await asyncio.gather(_tick_loop(), _settle_loop(), _lock_loop(), follow.run_forever(), fastfeed.run_forever(),
+                         hf.run_forever())
 
 
 async def _tick_loop() -> None:

@@ -12,7 +12,7 @@ import builtins
 from config import settings
 from src import storage
 
-STRATS = ("imp", "reb", "f4", "lock")
+STRATS = ("imp", "reb", "f4", "lock", "follow")
 PRICE_LIMITS = (0.05, 0.99)
 STAKE_LIMITS = (1.0, 1000.0)
 PCT_LIMITS = (0.1, 100.0)
@@ -123,6 +123,17 @@ _DEFAULTS = {
     "lock_pmax": _price(max(settings.LOCK_MIN_PRICE, settings.LOCK_MAX_PRICE)),
     "lock_gap": _nonneg(settings.LOCK_MIN_GAP_PCT),
     "lock_tries": _sec(1, 5)(settings.LOCK_MAX_TRIES),
+    **_strat_defaults("follow", settings.FOLLOW_ON, settings.FOLLOW_LIVE, settings.FOLLOW_COINS,
+                      settings.FOLLOW_STAKE_USDC, settings.FOLLOW_STAKE_PCT),
+    "follow_from": _sec(3, 300)(max(settings.FOLLOW_FROM_SEC, settings.FOLLOW_TO_SEC)),
+    "follow_to": _sec(1, 299)(min(settings.FOLLOW_FROM_SEC, settings.FOLLOW_TO_SEC)),
+    "follow_pmin": _price(min(settings.FOLLOW_MIN_PRICE, settings.FOLLOW_MAX_PRICE)),
+    "follow_pmax": _price(max(settings.FOLLOW_MIN_PRICE, settings.FOLLOW_MAX_PRICE)),
+    "follow_sizes": str(settings.FOLLOW_SIZES),
+    "follow_auto": bool(settings.FOLLOW_AUTO),
+    "follow_learned": "",
+    "follow_lead": bool(settings.FOLLOW_NEED_LEADER),
+    "follow_tf": str(settings.FOLLOW_TF),
     "last_report_day": 0,
 }
 
@@ -134,6 +145,8 @@ _CASTERS = {
     "f4_tiers": _tiers_csv, "f4_pmin": _price, "f4_pmax": _price, "f4_min_left": _sec(0, 3600),
     "lock_from": _sec(3, 60), "lock_to": _sec(2, 59), "lock_pmin": _price, "lock_pmax": _price, "lock_gap": _nonneg,
     "lock_tries": _sec(1, 5),
+    "follow_from": _sec(3, 300), "follow_to": _sec(1, 299), "follow_pmin": _price, "follow_pmax": _price,
+    "follow_sizes": str, "follow_lead": _bool, "follow_tf": str, "follow_auto": _bool, "follow_learned": str,
 }
 for _p in STRATS:
     _CASTERS.update({f"{_p}_on": _bool, f"{_p}_live": _bool, f"{_p}_stake": _stake, f"{_p}_mode": _mode,
