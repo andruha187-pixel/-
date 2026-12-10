@@ -98,13 +98,13 @@ class Settings:
     LOCK_FROM_SEC: int = _get_int("LOCK_FROM_SEC", 15)        # секунд до конца окна: с …
     LOCK_TO_SEC: int = _get_int("LOCK_TO_SEC", 6)             # … до
     LOCK_MIN_PRICE: float = _get_float("LOCK_MIN_PRICE", 0.95)
-    LOCK_MAX_PRICE: float = _get_float("LOCK_MAX_PRICE", 0.99)  # он же потолок предподписанного ордера
+    LOCK_MAX_PRICE: float = _get_float("LOCK_MAX_PRICE", 0.98)  # он же потолок ордера; 0.99 — «крошки», исчезают за доли с
     LOCK_MIN_GAP_PCT: float = _get_float("LOCK_MIN_GAP_PCT", 0.0)  # прогноз итога дальше от страйка хотя бы на, %
     LOCK_STAKE_USDC: float = _get_float("LOCK_STAKE_USDC", 5.0)    # меньше 5 акций биржа не берёт → не меньше ~$5
     LOCK_STAKE_PCT: float = _get_float("LOCK_STAKE_PCT", 0.0)
     LOCK_MAX_TRIES: int = _get_int("LOCK_MAX_TRIES", 3)       # попыток купить за окно (не исполнилось — снова)
     LOCK_PRESIGN: bool = _get_bool("LOCK_PRESIGN", True)      # подписывать ордера заранее
-    LOCK_PRESIGN_LEAD_SEC: int = _get_int("LOCK_PRESIGN_LEAD_SEC", 30)  # за столько с до участка входа
+    LOCK_PRESIGN_LEAD_SEC: int = _get_int("LOCK_PRESIGN_LEAD_SEC", 10)  # за столько с до участка входа (ордер свежий)
     LOCK_WARM_SEC: int = _get_int("LOCK_WARM_SEC", 4)         # «разогреть» соединение с биржей за столько с (0 — нет)
     LOCK_POLL_MS: int = _get_int("LOCK_POLL_MS", 50)          # опрос на участке входа (плюс сразу по каждому изменению стакана)
     LOCK_CL_MAX_AGE_SEC: float = _get_float("LOCK_CL_MAX_AGE_SEC", 3.0)   # цена Chainlink не старше
