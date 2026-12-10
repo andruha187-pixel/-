@@ -315,8 +315,9 @@ async def place_buy_order(token_id: str, price_cap: float, amount_usdc: float, t
 # 🔒 Замку важна каждая доля секунды: хорошие цены в последние секунды окна исчезают из стакана за 1–2 с. Обычный
 # place_market_order в момент сигнала и подписывает ордер, и отправляет. Здесь подпись делаем заранее (за ~45 с до
 # конца окна, по обоим токенам), а в момент сигнала — только отправка готового ордера.
-# Тип ордера (FAK) передаём при отправке ЯВНО: вариант «отправить без типа» не пробуем никогда — по умолчанию биржа
-# сделала бы из него лимитку GTC, которая висела бы в стакане после окна входа.
+# Тип ордера: в официальном SDK (polymarket-client) он зашит в сам подписанный ордер (SignedOrder.order_type = "FAK",
+# post_order(signed_order) без типа). Без типа отправляем ТОЛЬКО такой ордер, у которого внутри FAK, — иначе
+# (старые SDK: post_order(order, order_type=GTC по умолчанию)) получилась бы лимитка GTC, висящая в стакане.
 
 class PresignUnsupported(RuntimeError):
     """SDK не умеет подписать или отправить готовый ордер — 🔒 переходит на обычную отправку."""
@@ -345,16 +346,29 @@ async def presign_buy(token_id: str, price_cap: float, amount_usdc: float, order
     return res, float(amount)
 
 
+def embedded_order_type(order) -> str:
+    """Тип ордера, зашитый в подписанный ордер (SignedOrder.order_type), или ''."""
+    ot = getattr(order, "order_type", None)
+    if ot is None and isinstance(order, dict):
+        ot = order.get("order_type") or order.get("orderType")
+    ot = getattr(ot, "value", ot)
+    return str(ot or "").upper()
+
+
 async def post_signed(order, order_type: str = "FAK"):
-    """Отправить заранее подписанный ордер с явным типом (FAK). Метод SDK ищем по именам POST_METHODS и формам вызова
-    (ордер, order_type=…) / (order=…, order_type=…); не подошло ни одно — PresignUnsupported (тогда — обычная отправка)."""
+    """Отправить заранее подписанный ордер как FAK. Метод SDK ищем по именам POST_METHODS и формам вызова
+    (ордер, order_type=…) / (order=…, order_type=…) / (ордер) — последнее только если тип FAK уже внутри ордера
+    (официальный SDK). Не подошло ни одно — PresignUnsupported (тогда — обычная отправка)."""
     client = await _get_client()
     names = ([_post_used["name"]] if _post_used["name"] else []) + [n for n in POST_METHODS if n != _post_used["name"]]
+    forms = [((order,), {"order_type": order_type}), ((), {"order": order, "order_type": order_type})]
+    if embedded_order_type(order) == order_type.upper():
+        forms.append(((order,), {}))
     for name in names:
         fn = getattr(client, name, None)
         if fn is None or not callable(fn):
             continue
-        for args, kwargs in (((order,), {"order_type": order_type}), ((), {"order": order, "order_type": order_type})):
+        for args, kwargs in forms:
             try:
                 inspect.signature(fn).bind(*args, **kwargs)   # форму вызова проверяем ДО вызова: ничего не отправив
             except TypeError:

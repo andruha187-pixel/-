@@ -66,7 +66,8 @@ _stop_day = {"day": None}
 _k_cache: dict[tuple, float] = {}              # 🔒 (монета, старт) -> страйк по формуле (средняя 60 с до старта)
 _presign_started: set = set()                  # 🔒 (монета, старт) — подпись для окна уже запускали
 _live_ok: dict[tuple, bool] = {}               # 🔒 (монета, старт) -> реальная разрешена (проверено заранее)
-_warm_started: set = set()                     # 🔒 (монета, старт) — соединение с биржей перед участком уже грели
+_warm_started: set = set()                     # 🔒 старты окон — соединение с биржей перед участком уже грели
+_ping_ms: list = []                            # 🔒 время ответа биржи на запрос-разогрев (последние 50)
 _zone_tokens: set = set()                      # 🔒 токены окон на участке входа: их стакан будит быстрый цикл
 _wake: dict = {"event": None}
 _clock = time.time                             # часы 🔒 в реальной покупке (в тестах подменяются)
@@ -77,6 +78,7 @@ def reset() -> None:
     _presign_started.clear()
     _live_ok.clear()
     _warm_started.clear()
+    _ping_ms.clear()
     _zone_tokens.clear()
     presign.reset()
     _done.clear()
@@ -802,11 +804,12 @@ async def _lock_dry_check(att_id: int, token: str, t0: float | None = None) -> N
             log.debug("lock check: %s", exc)
 
 
-async def _lock_send(token: str, cap: float, want: float, meta: dict):
+async def _lock_send(token: str, cap: float, want: float, meta: dict, force_normal: bool = False):
     """Один реальный ордер FAK: готовый предподписанный, если есть, иначе обычный. → (ответ, отправлено $).
     meta["path"] — каким путём ушёл (presigned / normal) — заполняется до отправки, видно и при ошибке."""
     from src import polymarket_client
-    signed = presign.take(token, cap, want) if settings.LOCK_PRESIGN and presign.status["enabled"] else None
+    use = settings.LOCK_PRESIGN and presign.status["enabled"] and not force_normal
+    signed = presign.take(token, cap, want) if use else None
     if signed is not None:
         meta["path"] = "presigned"
         try:
@@ -835,6 +838,7 @@ async def _lock_live(w, info: dict, base: dict, cap: float, usdc: float, t_sig: 
     fill_lat = None
     cur = info
     n = 0
+    force_normal = False
     for i in range(tries):
         if i:
             now_i = _clock()
@@ -850,7 +854,7 @@ async def _lock_live(w, info: dict, base: dict, cap: float, usdc: float, t_sig: 
         t0 = time.monotonic()
         resp, sent, exc, meta = None, usdc, None, {"path": ""}
         try:
-            resp, sent = await _lock_send(token, cap, usdc, meta)
+            resp, sent = await _lock_send(token, cap, usdc, meta, force_normal)
         except Exception as e:  # noqa: BLE001
             exc = e
         path = meta["path"] or "?"
@@ -868,6 +872,9 @@ async def _lock_live(w, info: dict, base: dict, cap: float, usdc: float, t_sig: 
             storage.lock_attempt_log(**row, status="ERROR", error=f"{exc}"[:200], filled_usdc=0.0)
             last = f"ошибка: {exc}"[:200]
             text = f"{exc}".lower()
+            if path == "presigned" and "allowance" in text and not force_normal:
+                force_normal = True                 # обычная отправка SDK сама выдаёт разрешение и повторяет
+                continue
             if any(m in text for m in _MONEY_MARKERS):            # денег/разрешений нет — дальше бессмысленно
                 await _notify_error("lock", asset, exc)
                 break
@@ -931,10 +938,11 @@ def _maybe_presign(w, now: float) -> None:
 
 
 def _maybe_warm(w, now: float) -> None:
-    """За LOCK_WARM_SEC до участка входа — один лёгкий запрос к бирже тем же клиентом (стакан токена): соединение
-    (DNS, TLS) к моменту сигнала уже открыто, ордер не ждёт рукопожатия. Только если по окну возможна реальная."""
-    key = (w.asset, w.start)
-    if key in _warm_started or settings.LOCK_WARM_SEC <= 0 or not _live_ok.get(key):
+    """За LOCK_WARM_SEC до участка входа — один лёгкий запрос к бирже раз в окно. С ключом — подписанный запрос
+    баланса: он идёт тем же соединением, что и ордера (у SDK оно отдельное от публичного и живёт 30 с без запросов),
+    так что к сигналу соединение (TCP, TLS, HTTP/2) уже открыто. Время ответа запоминаем — «связь с биржей»."""
+    key = w.start
+    if key in _warm_started or settings.LOCK_WARM_SEC <= 0:
         return
     _warm_started.add(key)
     if len(_warm_started) > 5000:
@@ -944,11 +952,18 @@ def _maybe_warm(w, now: float) -> None:
 
 
 async def _warm(token: str) -> None:
+    from src import polymarket_client
+    t0 = time.monotonic()
     try:
-        from src import polymarket_client
-        await polymarket_client.get_orderbook(token)
+        if settings.POLY_PRIVATE_KEY:
+            await polymarket_client.get_usdc_balance()
+        else:
+            await polymarket_client.get_orderbook(token)
     except Exception as exc:  # noqa: BLE001 — разогрев необязателен
         log.debug("lock warm: %s", exc)
+        return
+    _ping_ms.append((time.monotonic() - t0) * 1000)
+    del _ping_ms[:-50]
 
 
 async def _presign_job(tokens: list, cap: float, want: float, n: int, end_ts: int) -> None:
@@ -975,12 +990,14 @@ def lock_tick(now: float | None = None) -> float:
             continue
         t_left = w.end - now
         key = ("lock", asset, w.start)
-        if lo - 1e-9 <= t_left <= hi + settings.LOCK_PRESIGN_LEAD_SEC:
-            _maybe_presign(w, now)
+        lead = max(settings.LOCK_PRESIGN_LEAD_SEC, settings.LOCK_WARM_SEC)
+        if lo - 1e-9 <= t_left <= hi + lead:
             if t_left > hi + 1e-9 and not _check_done(key):
                 _live_ready(w, now)                  # заранее: в момент сигнала — без запросов к базе
-                if t_left <= hi + settings.LOCK_WARM_SEC:
-                    _maybe_warm(w, now)
+            if t_left <= hi + settings.LOCK_PRESIGN_LEAD_SEC:
+                _maybe_presign(w, now)
+            if hi + 1e-9 < t_left <= hi + settings.LOCK_WARM_SEC:
+                _maybe_warm(w, now)
         if t_left > hi + 1e-9:
             nxt = min(nxt, max(poll, t_left - hi))
             continue
@@ -1050,6 +1067,9 @@ def lock_lines(since_ts: float = 0, until_ts: float | None = None) -> list[str]:
         out.append(f"Сигналов (тест): {len(dry)}; цена лидера ≤потолка держалась через 0.5 с — "
                    f"{a05}/{n05}" + (f" ({a05 / n05 * 100:.0f}%)" if n05 else "") + f", через 1 с — {a1}/{n1}"
                    + (f" ({a1 / n1 * 100:.0f}%)" if n1 else ""))
+    ping = _median(_ping_ms)
+    if ping is not None and until_ts is None:
+        out.append(f"Связь с биржей: запрос перед участком входа ~{ping:.0f} мс (медиана из {len(_ping_ms)})")
     real = storage.lock_attempts(since_ts, "live", until_ts)
     if real:
         filled = [r for r in real if (r["filled_usdc"] or 0) > 0]

@@ -34,7 +34,12 @@ async def main():
         await app.start()
         await app.updater.start_polling()
         try:
-            await telegram_ui.notify(telegram_ui.startup_text(forced_dry))
+            text = telegram_ui.startup_text(forced_dry)
+        except Exception as exc:  # noqa: BLE001 — меню не собралось: всё равно сообщаем, что запустились и почему сбой
+            log.warning("Стартовое сообщение не собралось: %s", exc)
+            text = f"🤖 Бот стратегий запущен, но стартовое сообщение не собралось: {exc}"
+        try:
+            await telegram_ui.notify(text)
         except Exception as exc:  # noqa: BLE001
             log.warning("Стартовое сообщение не ушло: %s", exc)
         jobs = [chainlink_feed.run_forever(), atr_feed.run_forever(), strategies.run_forever(), reporting.daily_loop()]

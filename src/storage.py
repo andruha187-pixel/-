@@ -13,6 +13,7 @@ SQLite-хранилище бота стратегий:
 решает исход).
 """
 from __future__ import annotations
+import logging
 import os
 import sqlite3
 import time
@@ -136,10 +137,67 @@ def _conn():
 # True, если при этом запуске файла базы ещё не было (создана с нуля). При каждом деплое без постоянного тома
 # на /app/data так и будет — настройки и история пропадают.
 DB_WAS_NEW = False
+# (чужой файл, наш файл, почему) — если по DB_PATH лежала база другого бота и мы завели свою рядом; иначе None
+DB_SWITCHED: tuple | None = None
+_OUR_TABLES = {"bot_settings", "windows", "windows4h", "trades", "lock_attempts"}
+ALT_DB_NAMES = ("strategies_bot.db", "strategies_bot_2.db", "strategies_bot_3.db")
+
+
+def _required() -> dict[str, set]:
+    """Колонки, без которых таблица не наша (колонки из _MIGRATIONS добавляются сами — их не требуем)."""
+    later = {t: {c for c, _typ in cols} for t, cols in _MIGRATIONS.items()}
+    return {"bot_settings": {"key", "value"},
+            "windows": set(WINDOW_COLUMNS) - later.get("windows", set()),
+            "windows4h": set(W4_COLUMNS), "trades": set(TRADE_COLUMNS), "lock_attempts": set(LOCK_COLUMNS)}
+
+
+def foreign_reason(path: str) -> str | None:
+    """Почему файл базы — не наш (лежит база другого бота): незнакомые таблицы или у наших таблиц не те колонки.
+    None — файла нет, он пустой или это наша база (в том числе прошлой версии)."""
+    if not os.path.exists(path):
+        return None
+    try:
+        con = sqlite3.connect(path, timeout=30)
+    except sqlite3.Error as exc:
+        return f"файл не открывается: {exc}"
+    try:
+        tables = {r[0] for r in con.execute("SELECT name FROM sqlite_master WHERE type = 'table'")}
+        extra = sorted(t for t in tables if t not in _OUR_TABLES and not t.startswith("sqlite_"))
+        if extra:
+            return "таблицы другого бота: " + ", ".join(extra[:5]) + ("…" if len(extra) > 5 else "")
+        for table, need in _required().items():
+            if table in tables:
+                have = {r[1] for r in con.execute(f"PRAGMA table_info({table})")}
+                miss = sorted(need - have, key=lambda c: (c != "strategy", c))   # самое говорящее — первым
+                if miss:
+                    return f"в таблице {table} нет колонок {', '.join(miss[:4])}" + ("…" if len(miss) > 4 else "")
+    except sqlite3.DatabaseError as exc:
+        return f"файл не читается как база: {exc}"
+    finally:
+        con.close()
+    return None
 
 
 def init_db():
-    global DB_WAS_NEW
+    """Создать таблицы. Если по DB_PATH лежит база другого бота (бывает, когда приложение Coolify с постоянным томом
+    раньше запускало другой бот), её не трогаем: заводим свою рядом (ALT_DB_NAMES) и помечаем в DB_SWITCHED."""
+    global DB_WAS_NEW, DB_SWITCHED
+    DB_SWITCHED = None
+    why = foreign_reason(settings.DB_PATH)
+    if why:
+        folder = os.path.dirname(settings.DB_PATH) or "."
+        alt = None
+        for name in ALT_DB_NAMES:
+            cand = os.path.join(folder, name)
+            if os.path.abspath(cand) != os.path.abspath(settings.DB_PATH) and not foreign_reason(cand):
+                alt = cand
+                break
+        if alt is None:
+            raise RuntimeError(f"{settings.DB_PATH}: база другого бота ({why}), и запасные имена заняты — задай DB_PATH")
+        logging.getLogger("storage").warning("%s — база другого бота (%s); не трогаю, моя база: %s",
+                                             settings.DB_PATH, why, alt)
+        DB_SWITCHED = (settings.DB_PATH, alt, why)
+        settings.DB_PATH = alt
     DB_WAS_NEW = not os.path.exists(settings.DB_PATH)
     with _conn() as conn:
         conn.executescript(_SCHEMA)

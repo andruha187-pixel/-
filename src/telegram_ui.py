@@ -42,8 +42,8 @@ BACKTEST = {
           "20 мин ≥0.5% — 99.1%, за 10 мин ≥0.35% — 99.5%. При цене 0.97 это ~+2% на ставку (как у Valet17). "
           "Цен 4h в архиве нет — бот пишет путь 4h, смотри в тесте.",
     "lock": "Как hanbaoji888 (его сторона = лидер по формуле Polymarket в 97–98% сделок). Архив 20.10–09.12, BTC+ETH, "
-            "за 15–6 с, ask 0.95–0.99: 661 ставка (13 в день), проиграно 10 (1 из 66), +1.27% на ставку, обе половины "
-            "периода в плюсе; BTC +1.6%, ETH +0.9%, SOL +1.5%; XRP, BNB, DOGE, HYPE — в минусе. Главное — скорость: "
+            "за 15–6 с, ask 0.95–0.98: 655 ставок (13 в день), проиграно 10 (1 из 66), +1.28% на ставку, обе половины "
+            "периода в плюсе (входы по 0.99 — 1% от всех и почти без выгоды); BTC +1.6%, ETH +0.9%, SOL +1.5%; XRP, BNB, DOGE, HYPE — в минусе. Главное — скорость: "
             "если входить на 2 с позже, купить удаётся лишь в 29% случаев и уже в минус. Поэтому ордера подписаны "
             "заранее, а тест пишет, держится ли цена через 0.5 и 1 с. Проверять — реальными ставками по $5.",
 }
@@ -153,7 +153,7 @@ PROMPTS = {
     ("f4", "price"): "✏️ Цена ведущей стороны 🕓: «0.85-0.97».",
     ("f4", "minleft"): "✏️ Не входить 🕓 позже, чем за … до конца: «2:00» или «120».",
     ("lock", "win"): "✏️ Участок входа 🔒 — секунд до конца окна 5m: «15-6». На архиве лучше всего 15–6 (с 18 с уже хуже).",
-    ("lock", "price"): "✏️ Цена лидера 🔒: «0.95-0.99». Верхняя граница — потолок ордера (по ней подписываем заранее).",
+    ("lock", "price"): "✏️ Цена лидера 🔒: «0.95-0.98». Верхняя граница — потолок ордера (по ней подписываем заранее).",
     ("lock", "gap"): "✏️ Зазор 🔒: насколько прогноз итоговой средней должен отличаться от средней на старте, % — например "
                      "«0.002» (0 — без условия; на архиве с 0.002 — меньше ставок, проигрышей чуть реже).",
     ("lock", "tries"): "✏️ Попыток купить 🔒 за окно, если ордер не исполнился (1–5). Столько ордеров и подписываем заранее "
@@ -236,7 +236,7 @@ def confirm_strat_live_text(p: str) -> str:
              f"Монеты: {', '.join(a.upper() for a in S.coins(p)) or 'нет'}; ставка {S.stake_text(p)} (не меньше 5 акций).",
              f"Правило: {S.rule_text(p)}."]
     if p == "lock":
-        lines.append("Ордера подписываются заранее (за ~45 с до конца окна), в момент сигнала — только отправка FAK по "
+        lines.append("Ордера подписываются заранее (за ~25 с до конца окна), в момент сигнала — только отправка FAK по "
                      f"≤{runtime_state.get('lock_pmax'):.2f}. Каждая попытка — в файле lock_attempts (📤 Файлы).")
     if runtime_state.get("dry_run"):
         lines.append("Бот сейчас в 🧪 DRY RUN — реальные пойдут после «🔴 Включить LIVE» в главном меню.")
@@ -407,10 +407,18 @@ def general_text(head: str = "") -> str:
         + (f"; вручную ${runtime_state.get('bank_manual'):g}" if runtime_state.get("bank_manual") else ""),
         f"Ключ кошелька: {'есть' if settings.POLY_PRIVATE_KEY else 'нет — только тест'}",
     ]
-    if storage.DB_WAS_NEW:
+    if storage.DB_SWITCHED:
+        lines.append(db_switched_text())
+    elif storage.DB_WAS_NEW:
         lines.append("⚠️ База создана при этом запуске. Если бот уже работал — подключи постоянный том на /app/data, "
                      "иначе каждый деплой стирает настройки и историю.")
     return "\n".join(lines)
+
+
+def db_switched_text() -> str:
+    old, new, why = storage.DB_SWITCHED
+    return (f"⚠️ В {old} лежит база другого бота ({why}) — её не трогаю. Моя база: {new}. Чтобы так и осталось, можно "
+            f"задать переменную DB_PATH={new}.")
 
 
 def general_markup() -> InlineKeyboardMarkup:
@@ -578,14 +586,29 @@ def build_app() -> Application:
     _app.add_handler(CommandHandler("stats", _cmd_stats))
     _app.add_handler(CallbackQueryHandler(_on_callback))
     _app.add_handler(MessageHandler(filters.TEXT & ~filters.COMMAND, _on_text))
+    _app.add_error_handler(_on_error)
     return _app
+
+
+async def _on_error(update, context) -> None:
+    """Ошибка в обработчике кнопки или команды — не молчим: пишем её в чат (и в лог)."""
+    err = getattr(context, "error", None)
+    log.warning("Telegram: ошибка обработки: %s", err, exc_info=err)
+    try:
+        chat = getattr(update, "effective_chat", None)
+        if chat is not None and _is_owner(update):
+            await context.bot.send_message(chat_id=chat.id, text=_fit(f"⚠️ Ошибка бота: {err}"))
+    except Exception:  # noqa: BLE001
+        pass
 
 
 def startup_text(forced_dry: bool = False) -> str:
     lines = ["🤖 Бот стратегий запущен.", "Режим: " + S.mode_text()] + [strat_line(p) for p in S.ORDER]
     if forced_dry:
         lines.append("⚠️ Был сохранён LIVE, но POLY_PRIVATE_KEY не задан — откатил в DRY RUN.")
-    if storage.DB_WAS_NEW:
+    if storage.DB_SWITCHED:
+        lines.append(db_switched_text())
+    elif storage.DB_WAS_NEW:
         lines.append(f"⚠️ База создана заново ({settings.DB_PATH}). Если бот уже работал — данные не сохраняются между "
                      "деплоями: подключи постоянный том (Persistent Storage) на /app/data.")
     lines.append("/menu — управление, /stats — статистика.")
