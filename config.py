@@ -1,12 +1,13 @@
 """
 Конфигурация бота стратегий. Все настройки — из переменных окружения; ключи не хардкодим.
 
-Бот торгует четыре стратегии на рынках Up/Down Polymarket (разобраны по кошелькам из сканера и проверены на
+Бот торгует пять стратегий на рынках Up/Down Polymarket (разобраны по кошелькам из сканера и проверены на
 архиве 20.10–09.12):
   ⚡ Импульс 5m      — сильный ход цены при ещё дешёвой ведущей стороне (0.55–0.72) — покупаем её;
   ↩️ Откат 5m        — после ралли (два окна вверх, рост продолжается) — DOWN на следующее окно до его открытия;
   🕓 Фаворит 4h      — за 40–5 мин до конца 4-часового окна сторона далеко от страйка — покупаем по ≤0.97;
-  🔒 Замок 5m        — за 15–6 с до конца исход почти заперт средней ценой (формула Polymarket) — лидер по ≤0.99.
+  🔒 Замок 5m        — за 15–6 с до конца исход почти заперт средней ценой (формула Polymarket) — лидер по ≤0.98;
+  👣 След 5m/15m     — сделка «почерка» кошелька hanbaoji888 в потоке рынка — та же сторона по ≤0.99.
 Всё ниже — только стартовые значения: дальше настройки меняются кнопками в Telegram и хранятся в базе.
 """
 import os
@@ -109,6 +110,30 @@ class Settings:
     LOCK_POLL_MS: int = _get_int("LOCK_POLL_MS", 50)          # опрос на участке входа (плюс сразу по каждому изменению стакана)
     LOCK_CL_MAX_AGE_SEC: float = _get_float("LOCK_CL_MAX_AGE_SEC", 3.0)   # цена Chainlink не старше
     LOCK_BOOK_MAX_AGE_MS: int = _get_int("LOCK_BOOK_MAX_AGE_MS", 30000)   # стакан без обновлений не дольше (как у других)
+
+    # --- 👣 След (кошелёк hanbaoji888): сделки «его почерка» в потоке рынка → та же сторона ---
+    FOLLOW_ON: bool = _get_bool("FOLLOW_ON", True)
+    FOLLOW_LIVE: bool = _get_bool("FOLLOW_LIVE", False)
+    FOLLOW_COINS: str = os.getenv("FOLLOW_COINS", "btc")
+    FOLLOW_TF: str = os.getenv("FOLLOW_TF", "5m,15m")
+    FOLLOW_FROM_SEC: int = _get_int("FOLLOW_FROM_SEC", 62)      # секунд до конца окна: с …
+    FOLLOW_TO_SEC: int = _get_int("FOLLOW_TO_SEC", 5)          # … до
+    FOLLOW_MIN_PRICE: float = _get_float("FOLLOW_MIN_PRICE", 0.95)
+    FOLLOW_MAX_PRICE: float = _get_float("FOLLOW_MAX_PRICE", 0.99)
+    FOLLOW_SIZES: str = os.getenv("FOLLOW_SIZES", "50,75,80,120")   # акций или $ (80 акций / на $80) — запасной список
+    FOLLOW_AUTO: bool = _get_bool("FOLLOW_AUTO", True)          # размеры — сами из его последних сделок
+    FOLLOW_LEARN_LAST: int = _get_int("FOLLOW_LEARN_LAST", 60)  # по скольким его последним сделкам
+    FOLLOW_LEARN_HOURS: int = _get_int("FOLLOW_LEARN_HOURS", 48)  # … и не старше
+    FOLLOW_LEARN_MIN_COUNT: int = _get_int("FOLLOW_LEARN_MIN_COUNT", 3)  # размер считаем его, если встретился ≥ раз
+    FOLLOW_LEARN_MIN_TRADES: int = _get_int("FOLLOW_LEARN_MIN_TRADES", 8)  # меньше сделок — запасной список
+    FOLLOW_LEARN_MIN_SIZE: int = _get_int("FOLLOW_LEARN_MIN_SIZE", 20)  # мелочь (5, 10) за почерк не берём
+    FOLLOW_SIZE_TOL: float = _get_float("FOLLOW_SIZE_TOL", 0.25)
+    FOLLOW_NEED_LEADER: bool = _get_bool("FOLLOW_NEED_LEADER", True)  # сторона = лидер по формуле Polymarket
+    FOLLOW_STAKE_USDC: float = _get_float("FOLLOW_STAKE_USDC", 5.0)
+    FOLLOW_STAKE_PCT: float = _get_float("FOLLOW_STAKE_PCT", 0.0)
+    FOLLOW_WALLET: str = os.getenv("FOLLOW_WALLET", "0xb41f5e590f7b80e1a1bb034016fe88a2e7c527fa")
+    FOLLOW_POLL_SEC: int = _get_int("FOLLOW_POLL_SEC", 10)      # история его сделок (data-api) — раз в
+    FOLLOW_CONFIRM_WAIT_SEC: int = _get_int("FOLLOW_CONFIRM_WAIT_SEC", 600)  # не нашлось в истории за — «не он»
 
     # --- 🔁 Запись (архив для разбора): путь 5m всех монет, стакан следующего окна до открытия, путь 4h ---
     REC_FROM_SEC: int = _get_int("REC_FROM_SEC", 270)
