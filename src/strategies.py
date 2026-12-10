@@ -1,0 +1,1204 @@
+"""
+Стратегии бота (каждая: вкл/выкл, 🧪 тест / 🔴 реально, свои монеты и ставка):
+
+⚡ Импульс 5m (imp) — как кошелёк pestimator. С IMP_FROM_SEC до IMP_TO_SEC секунд до конца окна: цена Chainlink ушла
+   от страйка на ≥ IMP_MIN_ATR ATR и за последние IMP_MOM_SEC секунд прошла ещё ≥ IMP_MOM_PCT % в ту же сторону, а
+   ведущая сторона в стакане ещё дешёвая (IMP_MIN_PRICE–IMP_MAX_PRICE) — покупаем её. Архив 20.10–09.12 (7 монет):
+   рынок недооценивает такой ход только пока цена ≤0.72 (выше — цена честная).
+↩️ Откат 5m (reb) — как семья BS2W. За REB_FROM_SEC–REB_TO_SEC секунд до открытия следующего окна: текущее окно выше
+   своего страйка на ≥ REB_MIN_UP_PCT %, цена выше, чем минуту назад, а прошлое окно закрылось UP — покупаем DOWN
+   следующего окна по цене ≤ REB_MAX_PRICE (до его открытия). После ралли следующее окно чаще закрывается вниз.
+🕓 Фаворит 4h (f4) — как кошелёк Valet17. Ступени «минут до конца : отрыв %» (по умолчанию 40:1.0, 20:0.5, 10:0.35):
+   ведущая сторона дальше от страйка, чем нужно на этом участке, и стоит F4_MIN_PRICE–F4_MAX_PRICE — покупаем.
+🔒 Замок 5m (lock) — как кошелёк hanbaoji888. Polymarket решает окно 5m по средней цене Chainlink за последние 60 с
+   против средней за 60 с до старта. За lock_from–lock_to секунд до конца большая часть этой средней уже набрана: бот
+   считает прогноз итога и покупает лидера, если его ask lock_pmin–lock_pmax. Хорошие цены здесь исчезают за 1–2 с,
+   поэтому проверка — по каждому изменению стакана (и не реже LOCK_POLL_MS мс), реальные ордера подписаны заранее
+   (src/presign.py), соединение с биржей «разогрето» за LOCK_WARM_SEC с до участка: в момент сигнала — только отправка.
+   Каждая попытка пишется в lock_attempts (задержка ответа биржи, исполнилось ли, держалась ли цена).
+
+Тестовая ставка — по живому стакану (сколько можно купить не дороже потолка), с комиссией тейкера. Реальная — FAK не
+дороже потолка, если стратегия 🔴, бот в LIVE и дневной стоп не сработал; не исполнилось — снова, пока условие
+держится. Одна ставка на окно у каждой стратегии. Итог — по официальному исходу рынка.
+"""
+from __future__ import annotations
+import asyncio
+import logging
+import time
+from collections import Counter, defaultdict
+
+from config import settings
+from src import atr_feed, book_stream, chainlink_feed, market_discovery, presign, runtime_state, storage, windows
+
+log = logging.getLogger("strategies")
+
+META = {
+    "imp": {"name": "⚡ Импульс 5m", "short": "⚡ Импульс", "tf": "5m"},
+    "reb": {"name": "↩️ Откат 5m", "short": "↩️ Откат", "tf": "5m"},
+    "f4": {"name": "🕓 Фаворит 4h", "short": "🕓 Фаворит 4h", "tf": "4h"},
+    "lock": {"name": "🔒 Замок 5m", "short": "🔒 Замок", "tf": "5m"},
+}
+ORDER = ("imp", "reb", "f4", "lock")
+MIN_ORDER_SHARES = 5.0        # меньше 5 акций биржа ордер не берёт
+MIN_TRADE_USDC = 1.0          # тестовая покупка меньше — «мало объёма», пробуем дальше
+PRICE_SLIP = 0.01             # потолок — ask + 1¢, но не выше верхней границы цены стратегии
+BOOK_MAX_AGE_MS = 30_000      # стакан без обновлений дольше — не входим
+PRE_BOOK_MAX_AGE_MS = 120_000  # стакан следующего окна до открытия обновляется реже
+LIVE_RETRY_SEC = 0.5
+LIVE_MAX_TRIES = 20
+LIVE_MAX_ERRORS = 3
+SETTLE_LAG_SEC = 90
+SETTLE_MAX_AGE_SEC = 3 * 86400
+ERROR_NOTE_EVERY_SEC = 3600
+BANK_REFRESH_SEC = 300
+LOCK_RETRY_SEC = 0.25          # 🔒: пауза между попытками в окне
+LOCK_CHECK_AFTER = (0.5, 1.0)  # 🔒 тест: через сколько секунд после сигнала смотрим, держится ли ask
+_MONEY_MARKERS = ("balance", "allowance", "insufficient funds")
+
+_done: dict[tuple, bool] = {}                  # (стратегия, монета, старт) -> ставка сделана / окно прошло
+_why_last: dict[tuple, str] = {}               # последняя причина «не входим» по окну
+_why: dict[str, Counter] = defaultdict(Counter)  # стратегия -> {причина: окон}
+_live_note: dict[str, dict] = defaultdict(lambda: {"why": "", "ts": 0.0})
+_err_notes: dict[str, float] = {}
+_bank = {"wallet": None, "ts": 0.0, "error": ""}
+_tasks: set = set()
+_stop_day = {"day": None}
+_k_cache: dict[tuple, float] = {}              # 🔒 (монета, старт) -> страйк по формуле (средняя 60 с до старта)
+_presign_started: set = set()                  # 🔒 (монета, старт) — подпись для окна уже запускали
+_live_ok: dict[tuple, bool] = {}               # 🔒 (монета, старт) -> реальная разрешена (проверено заранее)
+_warm_started: set = set()                     # 🔒 (монета, старт) — соединение с биржей перед участком уже грели
+_zone_tokens: set = set()                      # 🔒 токены окон на участке входа: их стакан будит быстрый цикл
+_wake: dict = {"event": None}
+_clock = time.time                             # часы 🔒 в реальной покупке (в тестах подменяются)
+
+
+def reset() -> None:
+    _k_cache.clear()
+    _presign_started.clear()
+    _live_ok.clear()
+    _warm_started.clear()
+    _zone_tokens.clear()
+    presign.reset()
+    _done.clear()
+    _why_last.clear()
+    _why.clear()
+    _live_note.clear()
+    _err_notes.clear()
+    _bank.update(wallet=None, ts=0.0, error="")
+    _stop_day["day"] = None
+
+
+# ------------------------------------------------------------ настройки ----
+
+def _rs(key: str):
+    return runtime_state.get(key)
+
+
+def on(p: str) -> bool:
+    return bool(_rs(f"{p}_on"))
+
+
+def live(p: str) -> bool:
+    return bool(_rs(f"{p}_live"))
+
+
+def coins(p: str) -> list[str]:
+    return runtime_state.coins(p)
+
+
+def price_range(p: str) -> tuple[float, float]:
+    if p == "imp":
+        return float(_rs("imp_pmin")), float(_rs("imp_pmax"))
+    if p == "reb":
+        return 0.01, float(_rs("reb_pmax"))
+    if p == "lock":
+        return float(_rs("lock_pmin")), float(_rs("lock_pmax"))
+    return float(_rs("f4_pmin")), float(_rs("f4_pmax"))
+
+
+def fee_rate(asset: str, tf: str) -> float:
+    return float(settings.FEE_BTC_5M if asset == "btc" and tf in ("5m", "15m") else settings.FEE_OTHER)
+
+
+def fee_for(asset: str, tf: str, usdc: float, price: float) -> float:
+    """Комиссия тейкера за покупку на usdc по цене price: rate × p × (1 − p) на акцию."""
+    if not price:
+        return 0.0
+    return round(fee_rate(asset, tf) * price * (1 - price) * usdc / price, 4)
+
+
+def mmss(sec: float) -> str:
+    sec = max(0, int(round(sec)))
+    return f"{sec // 60}:{sec % 60:02d}"
+
+
+def plural(n: int, one: str, few: str, many: str) -> str:
+    n = abs(int(n))
+    if n % 10 == 1 and n % 100 != 11:
+        return one
+    if 2 <= n % 10 <= 4 and not 12 <= n % 100 <= 14:
+        return few
+    return many
+
+
+def bets_text(n: int) -> str:
+    return f"{n} {plural(n, 'ставка', 'ставки', 'ставок')}"
+
+
+def rule_text(p: str) -> str:
+    if p == "imp":
+        return (f"за {mmss(_rs('imp_from'))}–{mmss(_rs('imp_to'))} до конца: отрыв ≥{_rs('imp_atr'):g} ATR, ход за "
+                f"{settings.IMP_MOM_SEC} с ≥{_rs('imp_mom'):g}% в ту же сторону, ведущая сторона "
+                f"{_rs('imp_pmin'):.2f}–{_rs('imp_pmax'):.2f}")
+    if p == "reb":
+        return (f"за {mmss(_rs('reb_from'))}–{mmss(_rs('reb_to'))} до открытия следующего окна: текущее окно "
+                f"≥+{_rs('reb_up'):g}% от страйка, цена выше, чем минуту назад, прошлое окно UP → DOWN следующего "
+                f"окна по ≤{_rs('reb_pmax'):.2f}")
+    if p == "lock":
+        gap = float(_rs("lock_gap"))
+        return (f"за {_rs('lock_from')}–{_rs('lock_to')} с до конца: лидер по формуле Polymarket (средняя Chainlink за "
+                f"последние 60 с против средней за 60 с до старта)" + (f", зазор ≥{gap:g}%" if gap > 0 else "")
+                + f", его ask {_rs('lock_pmin'):.2f}–{_rs('lock_pmax'):.2f}; до {_rs('lock_tries')} попыток за окно")
+    tiers = ", ".join(f"≤{sec // 60} мин ≥{pct:g}%" for sec, pct in runtime_state.tiers())
+    return (f"ступени {tiers}; не позже {mmss(_rs('f4_min_left'))} до конца; ведущая сторона "
+            f"{_rs('f4_pmin'):.2f}–{_rs('f4_pmax'):.2f}")
+
+
+# ----------------------------------------------------------- банк и ставка ----
+
+async def refresh_bank(force: bool = False) -> float | None:
+    if not settings.POLY_PRIVATE_KEY:
+        return None
+    now = time.time()
+    if not force and now - _bank["ts"] < BANK_REFRESH_SEC:
+        return _bank["wallet"]
+    _bank["ts"] = now
+    try:
+        from src import polymarket_client
+        val = await polymarket_client.get_usdc_balance()
+        if val is not None:
+            _bank.update(wallet=float(val), error="")
+    except Exception as exc:  # noqa: BLE001
+        _bank["error"] = f"{exc}"[:200]
+    return _bank["wallet"]
+
+
+def bank() -> tuple[float | None, str]:
+    """(банк для ставок в %, откуда): баланс кошелька, иначе заданный вручную."""
+    if _bank["wallet"] is not None:
+        return _bank["wallet"], "баланс кошелька"
+    m = float(_rs("bank_manual") or 0)
+    if m > 0:
+        return m, "банк вручную"
+    return None, "банк неизвестен"
+
+
+def stake(p: str) -> float:
+    """$ на ставку: фиксированная или % банка (банк неизвестен — фиксированная)."""
+    if _rs(f"{p}_mode") == "pct":
+        b, _src = bank()
+        if b is not None:
+            return round(max(0.0, b) * float(_rs(f"{p}_pct")) / 100.0, 2)
+    return float(_rs(f"{p}_stake"))
+
+
+def stake_text(p: str) -> str:
+    if _rs(f"{p}_mode") == "pct":
+        b, src = bank()
+        return f"{_rs(f'{p}_pct'):g}% банка" + (f" (~${stake(p):.2f})" if b is not None else f" ({src} — ${_rs(f'{p}_stake'):g})")
+    return f"${_rs(f'{p}_stake'):g}"
+
+
+def order_usdc(p: str, cap: float) -> float:
+    """Ставка, но не меньше 5 акций по потолку (меньший ордер биржа не берёт)."""
+    return max(stake(p), round(MIN_ORDER_SHARES * cap + 0.01, 2))
+
+
+# ------------------------------------------------------------- режим ----
+
+def today_live_pnl(now: float | None = None) -> float:
+    now = time.time() if now is None else now
+    day = int(now // 86400) * 86400
+    return sum(t["pnl_usdc"] or 0.0 for t in storage.trades_since(day - 6 * 3600)
+               if not t["dry_run"] and t["settled_ts"] and t["settled_ts"] >= day)
+
+
+def live_blocked(now: float | None = None) -> str | None:
+    if not settings.POLY_PRIVATE_KEY:
+        return "нет ключа POLY_PRIVATE_KEY"
+    if _rs("dry_run"):
+        return "бот в 🧪 DRY RUN"
+    s = float(_rs("stop") or 0)
+    if s > 0 and today_live_pnl(now) <= -s:
+        return f"дневной стоп −${s:g}"
+    return None
+
+
+def mode_text() -> str:
+    if _rs("dry_run"):
+        return "🧪 DRY RUN — реальных ордеров нет ни у одной стратегии"
+    live_s = [META[p]["short"] for p in ORDER if on(p) and live(p)]
+    return "🔴 LIVE — реальные: " + (", ".join(live_s) if live_s else "ни одна стратегия (все в 🧪 тесте)")
+
+
+# ------------------------------------------------------------ условия ----
+
+def _fresh_price(asset: str, now: float) -> float | None:
+    price, age = chainlink_feed.latest(asset, now)
+    if price is None or age is None or age > settings.CHAINLINK_MAX_AGE_SEC:
+        return None
+    return float(price)
+
+
+def _ask(token: str, max_age_ms: int) -> tuple[float | None, str]:
+    ask = book_stream.best_ask(token)
+    if ask is None:
+        return None, "нет стакана"
+    if not book_stream.is_fresh(token, max_age_ms):
+        return None, "стакан не обновлялся"
+    return float(ask), ""
+
+
+def eval_imp(w, now: float) -> tuple[bool, dict]:
+    """⚡ Импульс: (входим?, подробности). w — текущее окно 5m."""
+    info = {"t_left": w.end - now}
+    if w.strike is None:
+        return False, dict(info, why="нет страйка (бот не застал начало окна)")
+    price = _fresh_price(w.asset, now)
+    if price is None:
+        return False, dict(info, why="нет свежей цены Chainlink")
+    if price == w.strike:
+        return False, dict(info, why="цена на страйке")
+    side = "UP" if price > w.strike else "DOWN"
+    sgn = 1 if side == "UP" else -1
+    token = w.up if side == "UP" else w.down
+    atr = atr_feed.get(w.asset, now)
+    info.update(side=side, token=token, price_now=price, strike=w.strike,
+                dist_pct=abs(price - w.strike) / w.strike * 100, atr=atr)
+    ask, why = _ask(token, BOOK_MAX_AGE_MS)
+    info["ask"] = ask
+    lo, hi = price_range("imp")
+    if ask is None:
+        return False, dict(info, why=why)
+    if not lo - 1e-9 <= ask <= hi + 1e-9:
+        return False, dict(info, why=f"цена вне {lo:.2f}–{hi:.2f}")
+    if not atr:
+        return False, dict(info, why="нет ATR (Binance)")
+    datr = abs(price - w.strike) / atr
+    info["dist_atr"] = datr
+    if datr < float(_rs("imp_atr")) - 1e-9:
+        return False, dict(info, why=f"отрыв меньше {_rs('imp_atr'):g} ATR")
+    past = chainlink_feed.price_at(w.asset, now - settings.IMP_MOM_SEC, tolerance_sec=3.0)
+    if past is None:
+        return False, dict(info, why="нет цены 20 с назад")
+    mom = (price - past) / past * 100 * sgn
+    info["mom_pct"] = mom
+    if mom < float(_rs("imp_mom")) - 1e-12:
+        return False, dict(info, why=f"ход за {settings.IMP_MOM_SEC} с меньше {_rs('imp_mom'):g}%")
+    return True, info
+
+
+def eval_reb(cur, nxt, now: float) -> tuple[bool, dict]:
+    """↩️ Откат: cur — текущее окно 5m, nxt — следующее (его рынок уже найден)."""
+    info = {"t_left": nxt.start - now, "side": "DOWN", "token": nxt.down}
+    if cur.strike is None:
+        return False, dict(info, why="нет страйка текущего окна")
+    price = _fresh_price(cur.asset, now)
+    if price is None:
+        return False, dict(info, why="нет свежей цены Chainlink")
+    up = (price - cur.strike) / cur.strike * 100
+    info.update(price_now=price, strike=cur.strike, dist_pct=up)
+    if up < float(_rs("reb_up")) - 1e-12:
+        return False, dict(info, why=f"текущее окно меньше +{_rs('reb_up'):g}%")
+    p60 = chainlink_feed.price_at(cur.asset, now - 60, tolerance_sec=5.0)
+    if p60 is None:
+        return False, dict(info, why="нет цены минуту назад")
+    info["mom_pct"] = (price - p60) / p60 * 100
+    if price <= p60:
+        return False, dict(info, why="за минуту цена не выросла")
+    prev = windows.outcome(cur.asset, cur.start - windows.STEP)
+    if prev != "UP":
+        return False, dict(info, why="прошлое окно не UP" if prev else "исход прошлого окна неизвестен")
+    ask, why = _ask(nxt.down, PRE_BOOK_MAX_AGE_MS)
+    info["ask"] = ask
+    if ask is None:
+        return False, dict(info, why=why or "нет стакана следующего окна")
+    if ask > float(_rs("reb_pmax")) + 1e-9:
+        return False, dict(info, why=f"DOWN дороже {_rs('reb_pmax'):.2f}")
+    return True, info
+
+
+def f4_tier(t_left: float, dist_pct: float) -> tuple[int, float] | None:
+    for sec, pct in runtime_state.tiers():
+        if t_left <= sec + 1e-9 and dist_pct >= pct - 1e-12:
+            return sec, pct
+    return None
+
+
+def eval_f4(w, now: float) -> tuple[bool, dict]:
+    """🕓 Фаворит 4h: w — текущее окно 4h."""
+    info = {"t_left": w.end - now}
+    if w.strike is None:
+        return False, dict(info, why="нет страйка (бот не застал начало окна)")
+    price = _fresh_price(w.asset, now)
+    if price is None:
+        return False, dict(info, why="нет свежей цены Chainlink")
+    side = "UP" if price > w.strike else "DOWN"
+    token = w.up if side == "UP" else w.down
+    dist = abs(price - w.strike) / w.strike * 100
+    info.update(side=side, token=token, price_now=price, strike=w.strike, dist_pct=dist)
+    if f4_tier(info["t_left"], dist) is None:
+        return False, dict(info, why="отрыв меньше ступени")
+    ask, why = _ask(token, BOOK_MAX_AGE_MS)
+    info["ask"] = ask
+    lo, hi = price_range("f4")
+    if ask is None:
+        return False, dict(info, why=why)
+    if not lo - 1e-9 <= ask <= hi + 1e-9:
+        return False, dict(info, why=f"цена вне {lo:.2f}–{hi:.2f}")
+    return True, info
+
+
+# ------------------------------------------------------------- вход ----
+
+def dry_fill(token: str, cap: float, usdc: float) -> tuple[float | None, float]:
+    """(средняя цена, USDC) покупки на usdc по уровням asks не дороже cap."""
+    b = book_stream.get_book(token)
+    spent = shares = 0.0
+    for price, size in sorted((b or {}).get("asks", {}).items()):
+        if price > cap + 1e-9 or spent >= usdc - 1e-9:
+            break
+        take = min(price * size, usdc - spent)
+        spent += take
+        shares += take / price
+    return (round(spent / shares, 4), round(spent, 2)) if shares > 0 else (None, 0.0)
+
+
+def _cap(p: str, ask: float) -> float:
+    return round(min(ask + PRICE_SLIP, price_range(p)[1]), 2)
+
+
+def _task_done(task: asyncio.Task) -> None:
+    _tasks.discard(task)
+    if not task.cancelled() and task.exception() is not None:
+        log.warning("strategies: фоновая задача упала: %s", task.exception())
+
+
+def _spawn(coro) -> None:
+    task = asyncio.create_task(coro)
+    _tasks.add(task)
+    task.add_done_callback(_task_done)
+
+
+async def drain() -> None:
+    while _tasks:
+        await asyncio.gather(*list(_tasks), return_exceptions=True)
+
+
+def _enter(p: str, asset: str, tf: str, start: int, end: int, slug: str, info: dict, now: float) -> int:
+    ask = info["ask"]
+    cap = _cap(p, ask)
+    usdc = order_usdc(p, cap)
+    price, spent = dry_fill(info["token"], cap, usdc)
+    key = (p, asset, start)
+    if price is None or spent < MIN_TRADE_USDC:
+        _why_last[key] = "мало объёма в стакане"
+        return 0
+    _done[key] = True
+    base = dict(ts=int(now), strategy=p, asset=asset, tf=tf, start_ts=start, end_ts=end, slug=slug,
+                side=info["side"], token_id=info["token"], t_left=round(info["t_left"], 1),
+                price_now=info.get("price_now"), strike=info.get("strike"),
+                dist_pct=round(info["dist_pct"], 4) if info.get("dist_pct") is not None else None,
+                dist_atr=round(info["dist_atr"], 3) if info.get("dist_atr") is not None else None,
+                mom_pct=round(info["mom_pct"], 4) if info.get("mom_pct") is not None else None, ask=ask)
+    tid = storage.trade_log(**base, price=price, size_usdc=spent, shares=round(spent / price, 4),
+                            fee_usdc=fee_for(asset, tf, spent, price), dry_run=1, status="DRY")
+    if on(p) and live(p) and not storage.trade_exists(p, asset, start, dry_run=False):
+        why = live_blocked(now)
+        if why is None:
+            _spawn(_enter_live(p, asset, tf, start, end, info, base, cap, usdc, now))
+        else:
+            _live_note[p].update(why=why, ts=now)
+    return 1 if tid else 0
+
+
+def _reeval(p: str, asset: str, start: int, now: float) -> tuple[bool, dict]:
+    if p == "imp":
+        w = windows.current(asset, now)
+        return eval_imp(w, now) if w is not None and w.start == start else (False, {"why": "окно сменилось"})
+    if p == "reb":
+        cur, nxt = windows.current(asset, now), windows.upcoming(asset, now)
+        if cur is None or nxt is None or nxt.start != start:
+            return False, {"why": "окно сменилось"}
+        return eval_reb(cur, nxt, now)
+    w = windows.current4(asset, now)
+    return eval_f4(w, now) if w is not None and w.start == start else (False, {"why": "окно сменилось"})
+
+
+def _phase_open(p: str, info: dict) -> bool:
+    t = info.get("t_left", 0)
+    if p == "imp":
+        return float(_rs("imp_to")) - 1e-9 <= t
+    if p == "reb":
+        return float(_rs("reb_to")) - 1e-9 <= t
+    return float(_rs("f4_min_left")) - 1e-9 <= t
+
+
+async def _live_buy(token: str, cap: float, usdc: float):
+    """Реальная покупка FAK не дороже cap: (USDC, акций, id, статус) или None (не исполнилась)."""
+    from src import polymarket_client
+    tick = book_stream.tick_size(token)
+    cap = polymarket_client.round_price_for_buy(cap, tick)
+    try:
+        resp = await polymarket_client.place_buy_order(token, cap, usdc, tick, order_type="FAK")
+    except Exception as exc:  # noqa: BLE001
+        if polymarket_client.is_no_fill_error(exc):
+            return None
+        raise
+    return _parse_buy(resp, polymarket_client.buy_amount(usdc, cap) or usdc, cap)
+
+
+_NOFILL_STATUSES = ("unmatched", "canceled", "cancelled", "killed", "expired")
+
+
+def _parse_buy(resp, sent: float, cap: float):
+    """(USDC, акций, id, статус) из ответа биржи на BUY или None — не исполнилось. Сумм в ответе нет (или статус
+    delayed) — считаем, что ушло sent по потолку."""
+    from src import polymarket_client
+    oid = polymarket_client.response_field(resp, "order_id") or polymarket_client.response_field(resp, "orderID")
+    status = str(polymarket_client.response_field(resp, "status") or "matched")
+    amounts = polymarket_client.filled_amounts(resp)
+    if amounts is None and status.lower() in _NOFILL_STATUSES:
+        return None
+    if amounts is None or status.lower() == "delayed" or (amounts[0] <= 0 and status.lower() == "matched"):
+        spent, shares = sent, sent / cap
+    else:
+        spent, shares = amounts
+    if spent <= 0:
+        return None
+    return round(spent, 2), shares, str(oid or ""), status
+
+
+async def notify(text: str) -> None:
+    try:
+        from src import telegram_ui
+        await telegram_ui.notify(text)
+    except Exception:  # noqa: BLE001
+        pass
+
+
+async def _notify_error(p: str, asset: str, exc: BaseException) -> None:
+    key = f"{p}:{exc}".strip().lower()[:80]
+    now = time.time()
+    if now - _err_notes.get(key, 0.0) < ERROR_NOTE_EVERY_SEC:
+        return
+    _err_notes[key] = now
+    await notify(f"❌ {META[p]['short']} {asset.upper()}: ошибка ордера — {exc}"[:400])
+
+
+async def _enter_live(p: str, asset: str, tf: str, start: int, end: int, info: dict, base: dict, cap: float,
+                      usdc: float, now: float) -> None:
+    """Реальная покупка: не исполнилось целиком — снова через LIVE_RETRY_SEC, пока условие держится и участок входа не
+    кончился; добираем до суммы ставки. В Telegram — итог покупки."""
+    from src import polymarket_client
+    t0 = time.monotonic()
+    token, side = info["token"], info["side"]
+    spent = shares = 0.0
+    oids: list[str] = []
+    status, last = "", ""
+    orders = errors = 0
+    first_fill = None
+    cur_cap, cur_ask = cap, info["ask"]
+    for i in range(LIVE_MAX_TRIES):
+        t_now = now + (time.monotonic() - t0)
+        if i:
+            ok, again = _reeval(p, asset, start, t_now)
+            if again.get("t_left") is None or not _phase_open(p, again):
+                last = last or again.get("why") or "участок входа кончился"
+                break
+            if not ok or again.get("side") != side:
+                last = again.get("why") or "сторона сменилась"
+                await asyncio.sleep(LIVE_RETRY_SEC)
+                continue
+            cur_ask = again["ask"]
+            cur_cap = _cap(p, cur_ask)
+        left = round(usdc - spent, 2)
+        if left < max(1.0, round(MIN_ORDER_SHARES * cur_cap + 0.01, 2)):
+            break
+        orders += 1
+        try:
+            res = await _live_buy(token, cur_cap, left)
+        except Exception as exc:  # noqa: BLE001
+            last = f"ошибка: {exc}"[:200]
+            errors += 1
+            if polymarket_client.is_fatal_error(exc) or errors >= LIVE_MAX_ERRORS:
+                await _notify_error(p, asset, exc)
+                break
+            await asyncio.sleep(LIVE_RETRY_SEC)
+            continue
+        errors = 0
+        if res is None:
+            last = f"не исполнился по ≤{cur_cap:.2f}"
+        else:
+            got, got_shares, oid, status = res
+            if first_fill is None:
+                first_fill = (t_now, cur_ask)
+            spent += got
+            shares += got_shares
+            if oid:
+                oids.append(oid)
+            if usdc - spent < max(1.0, round(MIN_ORDER_SHARES * cur_cap + 0.01, 2)):
+                break
+        await asyncio.sleep(LIVE_RETRY_SEC)
+    note = f"ордеров {orders}" + (f"; {last}" if last and spent < usdc - 0.05 else "")
+    if spent <= 0:
+        storage.trade_log(**base, price=None, size_usdc=0.0, shares=0.0, fee_usdc=0.0, dry_run=0,
+                          status="SKIP_NOFILL", note=note[:300])
+        _live_note[p].update(why=last or "не исполнилось", ts=time.time())
+        return
+    price = round(spent / shares, 4) if shares > 0 else cur_cap
+    t_fill, ask_fill = first_fill or (now, info["ask"])
+    row = dict(base, ts=int(t_fill), t_left=round(info["t_left"] - (t_fill - now), 1), ask=ask_fill)
+    storage.trade_log(**row, price=price, size_usdc=round(spent, 2), shares=round(shares, 4),
+                      fee_usdc=fee_for(asset, tf, spent, price), dry_run=0, status=status or "matched",
+                      order_id=",".join(oids)[:500], note=note[:300])
+    _spawn(refresh_bank(force=True))
+    await notify(f"✅ {META[p]['short']} {asset.upper()}: {side} ${spent:.2f} по {price:.3f}"
+                 + (f" за {mmss(row['t_left'])} до {'открытия' if p == 'reb' else 'конца'}" if row["t_left"] else ""))
+
+
+# ---------------------------------------------------------------- тик ----
+
+def _check_done(key: tuple) -> bool:
+    """После рестарта в том же окне — не дублируем: в базе уже есть тестовая ставка."""
+    if key in _done:
+        return _done[key]
+    p, asset, start = key
+    _done[key] = storage.trade_exists(p, asset, start, dry_run=True)
+    return _done[key]
+
+
+def _passed(key: tuple) -> None:
+    """Участок входа прошёл без ставки — причина в счётчик (для экрана «почему нет ставок»)."""
+    if not _done.get(key):
+        _done[key] = True
+        why = _why_last.pop(key, "")
+        if why:
+            _why[key[0]][why] += 1
+
+
+def tick(now: float | None = None) -> int:
+    """Проверка всех стратегий по всем их монетам. Возвращает, сколько тестовых ставок записали."""
+    now = time.time() if now is None else now
+    done = 0
+    if on("imp"):
+        hi, lo = float(_rs("imp_from")), float(_rs("imp_to"))
+        for asset in coins("imp"):
+            w = windows.current(asset, now)
+            if w is None:
+                continue
+            key = ("imp", asset, w.start)
+            t_left = w.end - now
+            if t_left > hi + 1e-9 or _check_done(key):
+                continue
+            if t_left < lo - 1e-9:
+                _passed(key)
+                continue
+            ok, info = eval_imp(w, now)
+            if ok:
+                done += _enter("imp", asset, "5m", w.start, w.end, w.slug, info, now)
+            else:
+                _why_last[key] = info["why"]
+    if on("reb"):
+        hi, lo = float(_rs("reb_from")), float(_rs("reb_to"))
+        for asset in coins("reb"):
+            cur, nxt = windows.current(asset, now), windows.upcoming(asset, now)
+            if cur is None or nxt is None:
+                continue
+            key = ("reb", asset, nxt.start)
+            s_left = nxt.start - now
+            if s_left > hi + 1e-9 or _check_done(key):
+                continue
+            if s_left < lo - 1e-9:
+                _passed(key)
+                continue
+            ok, info = eval_reb(cur, nxt, now)
+            if ok:
+                done += _enter("reb", asset, "5m", nxt.start, nxt.end, nxt.slug, info, now)
+            else:
+                _why_last[key] = info["why"]
+    if on("f4"):
+        first = max((sec for sec, _pct in runtime_state.tiers()), default=0)
+        lo = float(_rs("f4_min_left"))
+        for asset in coins("f4"):
+            w = windows.current4(asset, now)
+            if w is None:
+                continue
+            key = ("f4", asset, w.start)
+            t_left = w.end - now
+            if t_left > first + 1e-9 or _check_done(key):
+                continue
+            if t_left < lo - 1e-9:
+                _passed(key)
+                continue
+            ok, info = eval_f4(w, now)
+            if ok:
+                done += _enter("f4", asset, "4h", w.start, w.end, w.slug, info, now)
+            else:
+                _why_last[key] = info["why"]
+    if len(_done) > 20000:
+        for k in sorted(_done, key=lambda k: k[2])[:10000]:
+            _done.pop(k, None)
+    return done
+
+
+# ------------------------------------------------------------ 🔒 Замок ----
+
+def lock_k(asset: str, start: int) -> float | None:
+    """Страйк окна по формуле Polymarket — средняя Chainlink за 60 с до старта. Посчитанный запоминаем."""
+    key = (asset, int(start))
+    v = _k_cache.get(key)
+    if v is None:
+        v = chainlink_feed.twap(asset, start - chainlink_feed.TWAP_SEC, start)
+        if v is not None:
+            if len(_k_cache) > 5000:
+                _k_cache.clear()
+            _k_cache[key] = v
+    return v
+
+
+def lock_state(asset: str, start: int, end: int, now: float) -> tuple[dict | None, str]:
+    """Прогноз исхода по формуле Polymarket на момент now: страйк k, прогноз итоговой средней proj (набранная часть
+    средней последних 60 с + текущая цена на остаток), лидер, зазор |proj−k| в %, запас до переворота flip_pct (на
+    сколько % должна в среднем сместиться цена на остатке, чтобы лидер сменился). (None, причина) — считать не по чему."""
+    k = lock_k(asset, start)
+    if k is None:
+        return None, "нет цен Chainlink за минуту до старта окна"
+    price, age = chainlink_feed.latest(asset, now)
+    if price is None or age is None or age > settings.LOCK_CL_MAX_AGE_SEC:
+        return None, "нет свежей цены Chainlink"
+    price = float(price)
+    span = chainlink_feed.TWAP_SEC
+    t_left = end - now
+    part = None
+    if t_left >= span:
+        frac, proj = 0.0, price
+    else:
+        part = chainlink_feed.twap(asset, end - span, now)
+        if part is None:
+            return None, "дыра в ценах Chainlink за последнюю минуту"
+        frac = (span - t_left) / span
+        proj = frac * part + (1 - frac) * price
+    if proj == k:
+        return None, "прогноз ровно на страйке"
+    side = "UP" if proj > k else "DOWN"
+    sgn = 1 if side == "UP" else -1
+    if frac < 1:
+        need = (k - frac * (part or 0.0)) / (1 - frac)
+        flip = (price - need) / price * 100 * sgn
+    else:
+        flip = 99.0
+    return dict(k=k, proj=proj, frac=frac, part=part, price_now=price, side=side,
+                gap_pct=abs(proj - k) / k * 100, flip_pct=flip, t_left=t_left), ""
+
+
+def eval_lock(w, now: float) -> tuple[bool, dict]:
+    """🔒 Замок: (входим?, подробности). w — текущее окно 5m."""
+    info = {"t_left": w.end - now}
+    st, why = lock_state(w.asset, w.start, w.end, now)
+    if st is None:
+        return False, dict(info, why=why)
+    token = w.up if st["side"] == "UP" else w.down
+    info.update(st, token=token, strike=st["k"], dist_pct=st["gap_pct"])
+    gap = float(_rs("lock_gap"))
+    if st["gap_pct"] < gap - 1e-12:
+        return False, dict(info, why=f"зазор меньше {gap:g}%")
+    ask = book_stream.best_ask(token)
+    if ask is None:
+        return False, dict(info, why="у лидера нет продавцов (ask пуст)")
+    if not book_stream.is_fresh(token, settings.LOCK_BOOK_MAX_AGE_MS):
+        return False, dict(info, ask=float(ask), why="стакан не обновлялся")
+    info["ask"] = float(ask)
+    lo, hi = price_range("lock")
+    if not lo - 1e-9 <= info["ask"] <= hi + 1e-9:
+        return False, dict(info, why=f"цена лидера вне {lo:.2f}–{hi:.2f}")
+    return True, info
+
+
+def _lock_note(info: dict) -> str:
+    return (f"формула Polymarket: страйк (средняя 60 с до старта) {info['k']:.8g}, прогноз итога {info['proj']:.8g}, "
+            f"набрано {info['frac'] * 100:.0f}% средней, зазор {info['gap_pct']:.4f}%, запас до переворота "
+            f"{info['flip_pct']:.4f}%")
+
+
+def _attempt_base(w, info: dict, cap: float, usdc: float) -> dict:
+    return dict(asset=w.asset, start_ts=w.start, side=info["side"], t_left=round(info["t_left"], 3),
+                ask=info.get("ask"), cap=cap, usdc=usdc, k_twap=info["k"], f_twap=info["proj"],
+                price_now=info["price_now"], gap_pct=round(info["gap_pct"], 6), flip_pct=round(info["flip_pct"], 6))
+
+
+def _live_ready(w, now: float) -> bool:
+    """Можно ли по этому окну реальную 🔒 (проверяется заранее, на подходе к участку входа: в момент сигнала — без
+    запросов к базе)."""
+    key = (w.asset, w.start)
+    v = _live_ok.get(key)
+    if v is None:
+        v = bool(live("lock") and live_blocked(now) is None
+                 and not storage.trade_exists("lock", w.asset, w.start, dry_run=False))
+        if len(_live_ok) > 5000:
+            _live_ok.clear()
+        _live_ok[key] = v
+    return v and live("lock")
+
+
+def _enter_lock(w, info: dict, now: float) -> int:
+    """Сигнал 🔒: сначала — реальный ордер (если 🔴), запись тестовой ставки и проверка «держится ли цена» — следом,
+    отдельной задачей (чтобы не задерживать ордер)."""
+    key = ("lock", w.asset, w.start)
+    _done[key] = True
+    t_sig = time.monotonic()
+    cap = round(price_range("lock")[1], 2)
+    usdc = order_usdc("lock", cap)
+    note = _lock_note(info)
+    base = dict(ts=int(now), strategy="lock", asset=w.asset, tf="5m", start_ts=w.start, end_ts=w.end, slug=w.slug,
+                side=info["side"], token_id=info["token"], t_left=round(info["t_left"], 2),
+                price_now=info["price_now"], strike=round(info["k"], 8), dist_pct=round(info["gap_pct"], 5),
+                dist_atr=None, mom_pct=None, ask=info["ask"])
+    if _live_ready(w, now):
+        _spawn(_lock_live(w, info, base, cap, usdc, t_sig, note))
+    elif live("lock"):
+        why = live_blocked(now)
+        if why is None:
+            why = ("по этому окну уже была реальная ставка" if storage.trade_exists("lock", w.asset, w.start, dry_run=False)
+                   else "🔴 включили, когда окно уже подходило к концу — реальные со следующего окна")
+        _live_note["lock"].update(why=why, ts=now)
+    _spawn(_lock_dry_record(w, info, base, cap, usdc, now, note))
+    return 1
+
+
+async def _lock_dry_record(w, info: dict, base: dict, cap: float, usdc: float, now: float, note: str) -> None:
+    """Тестовая ставка 🔒 по живому стакану + строка в lock_attempts + проверка, держится ли ask после сигнала."""
+    price, spent = dry_fill(info["token"], cap, usdc)
+    if price is not None and spent >= MIN_TRADE_USDC:
+        storage.trade_log(**base, price=price, size_usdc=spent, shares=round(spent / price, 4),
+                          fee_usdc=fee_for(w.asset, "5m", spent, price), dry_run=1, status="DRY", note=note[:300])
+    else:
+        _why["lock"]["мало объёма в стакане"] += 1
+    att = storage.lock_attempt_log(ts=now, try_no=0, mode="dry", path="dry", **_attempt_base(w, info, cap, usdc),
+                                   filled_usdc=spent, filled_shares=round(spent / price, 4) if price else 0.0,
+                                   fill_price=price, status="DRY" if price else "DRY_NOVOL")
+    await _lock_dry_check(att, info["token"], time.monotonic() - (time.time() - now))
+
+
+async def _lock_dry_check(att_id: int, token: str, t0: float | None = None) -> None:
+    """Через 0.5 и 1 с после сигнала — ask лидера: держится ли цена (в реале хорошие цены исчезают за 1–2 с)."""
+    t0 = time.monotonic() if t0 is None else t0
+    for delay, field in zip(LOCK_CHECK_AFTER, ("ask_after_05", "ask_after_1")):
+        await asyncio.sleep(max(0.0, delay - (time.monotonic() - t0)))
+        ask = book_stream.best_ask(token)
+        try:
+            storage.lock_attempt_update(att_id, **{field: float(ask) if ask is not None else None})
+        except Exception as exc:  # noqa: BLE001
+            log.debug("lock check: %s", exc)
+
+
+async def _lock_send(token: str, cap: float, want: float, meta: dict):
+    """Один реальный ордер FAK: готовый предподписанный, если есть, иначе обычный. → (ответ, отправлено $).
+    meta["path"] — каким путём ушёл (presigned / normal) — заполняется до отправки, видно и при ошибке."""
+    from src import polymarket_client
+    signed = presign.take(token, cap, want) if settings.LOCK_PRESIGN and presign.status["enabled"] else None
+    if signed is not None:
+        meta["path"] = "presigned"
+        try:
+            return await polymarket_client.post_signed(signed.order, "FAK"), signed.usdc
+        except polymarket_client.PresignUnsupported as exc:
+            presign.disable(str(exc))
+            meta["path"] = "normal (нет отправки готового)"
+    else:
+        meta["path"] = "normal"
+    tick = book_stream.tick_size(token)
+    cap2 = polymarket_client.round_price_for_buy(cap, tick)
+    resp = await polymarket_client.place_buy_order(token, cap2, want, tick, order_type="FAK")
+    return resp, polymarket_client.buy_amount(want, cap2) or want
+
+
+async def _lock_live(w, info: dict, base: dict, cap: float, usdc: float, t_sig: float, note: str) -> None:
+    """Реальная покупка 🔒: до lock_tries попыток, пока лидер тот же, цена в диапазоне и участок входа не кончился.
+    Каждая попытка — строка в lock_attempts (путь, задержка ответа биржи, от сигнала, исполнилось ли)."""
+    from src import polymarket_client
+    asset, token, side = w.asset, info["token"], info["side"]
+    tries = max(1, int(_rs("lock_tries")))
+    spent = shares = 0.0
+    oids: list[str] = []
+    status, last = "", ""
+    paths: list[str] = []
+    fill_lat = None
+    cur = info
+    n = 0
+    for i in range(tries):
+        if i:
+            now_i = _clock()
+            ok, again = eval_lock(w, now_i)
+            if again.get("t_left", 0) < float(_rs("lock_to")) - 1e-9:
+                last = last or "участок входа кончился"
+                break
+            if not ok or again.get("side") != side:
+                last = again.get("why") or "сторона сменилась"
+                break
+            cur = again
+        n += 1
+        t0 = time.monotonic()
+        resp, sent, exc, meta = None, usdc, None, {"path": ""}
+        try:
+            resp, sent = await _lock_send(token, cap, usdc, meta)
+        except Exception as e:  # noqa: BLE001
+            exc = e
+        path = meta["path"] or "?"
+        lat = (time.monotonic() - t0) * 1000
+        since = (time.monotonic() - t_sig) * 1000
+        paths.append(path)
+        row = dict(ts=_clock(), try_no=i + 1, mode="live", path=path, latency_ms=round(lat, 1),
+                   since_signal_ms=round(since, 1), **_attempt_base(w, cur, cap, sent))
+        if exc is not None:
+            if polymarket_client.is_no_fill_error(exc):
+                storage.lock_attempt_log(**row, status="NOFILL", error=f"{exc}"[:200], filled_usdc=0.0)
+                last = f"не исполнился по ≤{cap:.2f}"
+                await asyncio.sleep(LOCK_RETRY_SEC)
+                continue
+            storage.lock_attempt_log(**row, status="ERROR", error=f"{exc}"[:200], filled_usdc=0.0)
+            last = f"ошибка: {exc}"[:200]
+            text = f"{exc}".lower()
+            if any(m in text for m in _MONEY_MARKERS):            # денег/разрешений нет — дальше бессмысленно
+                await _notify_error("lock", asset, exc)
+                break
+            if path == "presigned":
+                # готовый ордер биржа/SDK не приняли — предподпись выключаем, следующая попытка — обычной отправкой
+                presign.disable(f"ошибка отправки готового ордера: {exc}")
+                await asyncio.sleep(LOCK_RETRY_SEC)
+                continue
+            if polymarket_client.is_fatal_error(exc):
+                await _notify_error("lock", asset, exc)
+                break
+            await asyncio.sleep(LOCK_RETRY_SEC)
+            continue
+        got = _parse_buy(resp, sent, cap)
+        if got is None:
+            storage.lock_attempt_log(**row, status="NOFILL", filled_usdc=0.0)
+            last = f"не исполнился по ≤{cap:.2f}"
+            await asyncio.sleep(LOCK_RETRY_SEC)
+            continue
+        g_usdc, g_sh, oid, status = got
+        storage.lock_attempt_log(**row, status=status or "matched", filled_usdc=g_usdc, filled_shares=round(g_sh, 4),
+                                 fill_price=round(g_usdc / g_sh, 4) if g_sh else None)
+        spent, shares, fill_lat = g_usdc, g_sh, (lat, since, cur, path)
+        if oid:
+            oids.append(oid)
+        break                                    # одна покупка на окно
+    if not presign.status["enabled"] and presign.status["disabled_at"] >= t_sig - 1:
+        await notify(f"⚠️ 🔒 Предподпись ордеров не работает: {presign.status['error']} — дальше ордера идут обычной "
+                     "отправкой (медленнее).")
+    info_txt = f"путь {' → '.join(paths) or '—'}, попыток {n}"
+    if spent <= 0:
+        storage.trade_log(**base, price=None, size_usdc=0.0, shares=0.0, fee_usdc=0.0, dry_run=0,
+                          status="SKIP_NOFILL", note=(info_txt + (f"; {last}" if last else "") + "; " + note)[:300])
+        _live_note["lock"].update(why=last or "не исполнилось", ts=time.time())
+        return
+    lat, since, cur, fill_path = fill_lat
+    price = round(spent / shares, 4) if shares > 0 else cap
+    row = dict(base, ts=int(time.time()), t_left=round(cur["t_left"], 2), ask=cur.get("ask"))
+    storage.trade_log(**row, price=price, size_usdc=round(spent, 2), shares=round(shares, 4),
+                      fee_usdc=fee_for(asset, "5m", spent, price), dry_run=0, status=status or "matched",
+                      order_id=",".join(oids)[:500],
+                      note=(f"{info_txt}, ответ биржи {lat:.0f} мс, от сигнала {since:.0f} мс; " + note)[:300])
+    _spawn(refresh_bank(force=True))
+    await notify(f"✅ 🔒 Замок {asset.upper()}: {side} ${spent:.2f} по {price:.3f} за {cur['t_left']:.0f} с до конца "
+                 f"(ответ биржи {lat:.0f} мс, {'готовый ордер' if fill_path == 'presigned' else 'обычная отправка'})")
+
+
+def _maybe_presign(w, now: float) -> None:
+    """За LOCK_PRESIGN_LEAD_SEC до участка входа — подписать ордера по обоим токенам окна (только если 🔒 🔴 и LIVE)."""
+    key = (w.asset, w.start)
+    if key in _presign_started or not settings.LOCK_PRESIGN or not presign.status["enabled"]:
+        return
+    if not live("lock") or live_blocked(now) is not None:
+        return
+    _presign_started.add(key)
+    if len(_presign_started) > 5000:
+        _presign_started.clear()
+        _presign_started.add(key)
+    cap = round(price_range("lock")[1], 2)
+    _spawn(_presign_job([w.up, w.down], cap, order_usdc("lock", cap), max(1, int(_rs("lock_tries"))), w.end))
+
+
+def _maybe_warm(w, now: float) -> None:
+    """За LOCK_WARM_SEC до участка входа — один лёгкий запрос к бирже тем же клиентом (стакан токена): соединение
+    (DNS, TLS) к моменту сигнала уже открыто, ордер не ждёт рукопожатия. Только если по окну возможна реальная."""
+    key = (w.asset, w.start)
+    if key in _warm_started or settings.LOCK_WARM_SEC <= 0 or not _live_ok.get(key):
+        return
+    _warm_started.add(key)
+    if len(_warm_started) > 5000:
+        _warm_started.clear()
+        _warm_started.add(key)
+    _spawn(_warm(w.up))
+
+
+async def _warm(token: str) -> None:
+    try:
+        from src import polymarket_client
+        await polymarket_client.get_orderbook(token)
+    except Exception as exc:  # noqa: BLE001 — разогрев необязателен
+        log.debug("lock warm: %s", exc)
+
+
+async def _presign_job(tokens: list, cap: float, want: float, n: int, end_ts: int) -> None:
+    was = presign.status["enabled"]
+    await presign.prepare(tokens, cap, want, n, end_ts)
+    if was and not presign.status["enabled"]:
+        await notify(f"⚠️ 🔒 Предподпись ордеров не работает: {presign.status['error']} — ордера пойдут обычной "
+                     "отправкой (подпись в момент сигнала, медленнее).")
+
+
+def lock_tick(now: float | None = None) -> float:
+    """Проверка 🔒 по всем его монетам. Возвращает, через сколько секунд проверить снова: на участке входа — каждые
+    LOCK_POLL_MS мс, иначе — к началу участка (но не реже раза в секунду)."""
+    now = time.time() if now is None else now
+    if not on("lock"):
+        return 1.0
+    hi, lo = float(_rs("lock_from")), float(_rs("lock_to"))
+    poll = max(0.02, settings.LOCK_POLL_MS / 1000.0)
+    nxt = 1.0
+    zone: set = set()
+    for asset in coins("lock"):
+        w = windows.current(asset, now)
+        if w is None:
+            continue
+        t_left = w.end - now
+        key = ("lock", asset, w.start)
+        if lo - 1e-9 <= t_left <= hi + settings.LOCK_PRESIGN_LEAD_SEC:
+            _maybe_presign(w, now)
+            if t_left > hi + 1e-9 and not _check_done(key):
+                _live_ready(w, now)                  # заранее: в момент сигнала — без запросов к базе
+                if t_left <= hi + settings.LOCK_WARM_SEC:
+                    _maybe_warm(w, now)
+        if t_left > hi + 1e-9:
+            nxt = min(nxt, max(poll, t_left - hi))
+            continue
+        if _check_done(key):
+            continue
+        if t_left < lo - 1e-9:
+            _passed(key)
+            continue
+        ok, info = eval_lock(w, now)
+        if ok:
+            _enter_lock(w, info, now)
+        else:
+            _why_last[key] = info["why"]
+            zone.update((w.up, w.down))
+        nxt = min(nxt, poll)
+    _zone_tokens.clear()
+    _zone_tokens.update(zone)
+    return nxt
+
+
+def _on_book(token: str, _recv_ms=None, _server_ms=None) -> None:
+    """Слушатель стакана: изменился стакан окна на участке входа 🔒 — проверить условие сразу, не дожидаясь опроса."""
+    ev = _wake["event"]
+    if ev is not None and token in _zone_tokens:
+        ev.set()
+
+
+async def _lock_loop() -> None:
+    ev = asyncio.Event()
+    _wake["event"] = ev
+    book_stream.add_listener(_on_book)
+    last_trim = 0.0
+    while True:
+        delay = 1.0
+        try:
+            now = time.time()
+            delay = lock_tick(now)
+            if now - last_trim >= 60:
+                last_trim = now
+                presign.trim(now)
+        except Exception as exc:  # noqa: BLE001
+            log.warning("lock tick: %s", exc)
+        try:
+            await asyncio.wait_for(ev.wait(), timeout=delay)
+        except asyncio.TimeoutError:
+            pass
+        ev.clear()
+
+
+def _median(xs: list) -> float | None:
+    xs = sorted(x for x in xs if x is not None)
+    return xs[len(xs) // 2] if xs else None
+
+
+def lock_lines(since_ts: float = 0, until_ts: float | None = None) -> list[str]:
+    """Сводка попыток 🔒: тест — держится ли цена после сигнала; реальные — исполнилось ли, задержки."""
+    out = []
+    dry = storage.lock_attempts(since_ts, "dry", until_ts)
+    if dry:
+        cap_of = {r["id"]: r["cap"] for r in dry}
+        def held(field):
+            xs = [r for r in dry if r[field] is not None or r["ts"] < time.time() - 5]
+            ok = sum(1 for r in xs if r[field] is not None and r[field] <= (cap_of[r["id"]] or 0.99) + 1e-9)
+            return ok, len(xs)
+        a05, n05 = held("ask_after_05")
+        a1, n1 = held("ask_after_1")
+        out.append(f"Сигналов (тест): {len(dry)}; цена лидера ≤потолка держалась через 0.5 с — "
+                   f"{a05}/{n05}" + (f" ({a05 / n05 * 100:.0f}%)" if n05 else "") + f", через 1 с — {a1}/{n1}"
+                   + (f" ({a1 / n1 * 100:.0f}%)" if n1 else ""))
+    real = storage.lock_attempts(since_ts, "live", until_ts)
+    if real:
+        filled = [r for r in real if (r["filled_usdc"] or 0) > 0]
+        windows_n = len({(r["asset"], r["start_ts"]) for r in real})
+        win_filled = len({(r["asset"], r["start_ts"]) for r in filled})
+        lat = _median([r["latency_ms"] for r in real])
+        since = _median([r["since_signal_ms"] for r in real])
+        paths = Counter(r["path"] for r in real)
+        out.append(f"Реальные попытки: {len(real)} в {windows_n} окнах, купилось в {win_filled} "
+                   f"({win_filled / windows_n * 100:.0f}% окон)" + (f"; ответ биржи медиана {lat:.0f} мс" if lat else "")
+                   + (f", от сигнала {since:.0f} мс" if since else "") + "; " + ", ".join(f"{k} {v}" for k, v in paths.items()))
+    return out
+
+
+# ------------------------------------------------------------- итоги ----
+
+def _is_buy(t: dict) -> bool:
+    return (t.get("size_usdc") or 0) > 0 and not str(t.get("status") or "").startswith("SKIP")
+
+
+def row_pnl(t: dict, outcome: str) -> float:
+    if not _is_buy(t):
+        return 0.0
+    return (t["shares"] if outcome == t["side"] else 0.0) - t["size_usdc"] - (t["fee_usdc"] or 0.0)
+
+
+async def _official(t: dict, now: float, cache: dict) -> str | None:
+    key = (t["tf"], t["asset"], t["start_ts"])
+    if key in cache:
+        return cache[key]
+    if t["tf"] == "4h":
+        o = await windows.outcome4(t["asset"], t["start_ts"], t["slug"]) if now - t["end_ts"] >= SETTLE_LAG_SEC else None
+    else:
+        o = storage.window_outcome(t["asset"], t["start_ts"])
+        if o is None and now - t["end_ts"] >= SETTLE_LAG_SEC:
+            try:
+                o = await market_discovery.get_resolution(t["slug"])
+            except Exception:  # noqa: BLE001
+                o = None
+            if o in ("UP", "DOWN"):
+                storage.window_upsert(t["asset"], t["start_ts"], outcome=o)
+            await asyncio.sleep(0.2)
+    cache[key] = o
+    return o
+
+
+def settle_text(t: dict, outcome: str, pnl: float) -> str:
+    win = outcome == t["side"]
+    return (f"{'🟢' if win else '🔴'} {META[t['strategy']]['short']} {t['asset'].upper()}: исход {outcome}, ставка "
+            f"{t['side']} ${t['size_usdc']:.2f} по {t['price']:.3f} → {pnl:+.2f} USDC")
+
+
+async def settle_trades(now: float | None = None) -> int:
+    """Итоги ставок по официальному исходу. Реальные — в Telegram."""
+    now = time.time() if now is None else now
+    n = 0
+    cache: dict = {}
+    for t in storage.trades_open(int(now - 30)):
+        if t["end_ts"] < now - SETTLE_MAX_AGE_SEC:
+            continue
+        o = await _official(t, now, cache)
+        if o not in ("UP", "DOWN"):
+            continue
+        pnl = round(row_pnl(t, o), 4)
+        if storage.trade_settle(t["id"], o, pnl):
+            n += 1
+            if not t["dry_run"] and _is_buy(t):
+                await notify(settle_text(t, o, pnl))
+    return n
+
+
+def trade_stats(since_ts: int = 0, live_only: bool = False, p: str | None = None, asset: str | None = None,
+                until_ts: int | None = None) -> dict:
+    rows = [t for t in storage.trades_since(since_ts, p) if bool(t["dry_run"]) != live_only
+            and (asset is None or t["asset"] == asset) and (until_ts is None or t["ts"] < until_ts)]
+    bets = [t for t in rows if _is_buy(t)]
+    settled = [t for t in bets if t["outcome"]]
+    wins = sum(1 for t in settled if t["outcome"] == t["side"])
+    return {"bets": len(bets), "settled": len(settled), "wins": wins,
+            "pnl": sum(t["pnl_usdc"] or 0.0 for t in settled), "staked": sum(t["size_usdc"] or 0.0 for t in settled),
+            "avg_price": (sum(t["price"] for t in bets) / len(bets)) if bets else None,
+            "skipped": sum(1 for t in rows if str(t["status"] or "").startswith("SKIP"))}
+
+
+def stats_line(name: str, st: dict) -> str:
+    if not st["bets"]:
+        return f"{name}: ставок нет"
+    s = f"{name}: {bets_text(st['bets'])}"
+    if st["avg_price"]:
+        s += f" (ср. цена {st['avg_price']:.3f})"
+    if st["settled"]:
+        s += (f", выигр. {st['wins']}/{st['settled']}, {st['pnl']:+.2f} $"
+              + (f" ({st['pnl'] / st['staked'] * 100:+.1f}%)" if st["staked"] else ""))
+    return s
+
+
+def day_text(p: str, now: float | None = None) -> str:
+    now = time.time() if now is None else now
+    day = int(now // 86400) * 86400
+    test, real = trade_stats(day, False, p), trade_stats(day, True, p)
+
+    def part(st):
+        if not st["bets"]:
+            return "ставок нет"
+        return bets_text(st["bets"]) + (f", {st['pnl']:+.2f} $" if st["settled"] else "")
+    s = f"тест — {part(test)}"
+    if real["bets"] or (on(p) and live(p)):
+        s += f"; реальные — {part(real)}"
+    return s
+
+
+def why_lines(p: str, top: int = 4) -> list[str]:
+    c = _why.get(p)
+    if not c:
+        return []
+    return [f"  {why} — {n}" for why, n in c.most_common(top)]
+
+
+async def run_forever() -> None:
+    """Тик раз в секунду: окна (запись, рынки, исходы) и стратегии; отдельно — исходы и итоги (запросы к Gamma) и
+    быстрый цикл 🔒 Замка (на его участке входа — каждые LOCK_POLL_MS мс)."""
+    await asyncio.sleep(3)
+    await asyncio.gather(_tick_loop(), _settle_loop(), _lock_loop())
+
+
+async def _tick_loop() -> None:
+    last_trim = 0.0
+    while True:
+        try:
+            now = time.time()
+            windows.tick(now)
+            tick(now)
+            if time.monotonic() - last_trim >= 3600:
+                last_trim = time.monotonic()
+                windows.trim(now)
+        except Exception as exc:  # noqa: BLE001
+            log.warning("tick: %s", exc)
+        await asyncio.sleep(1.0 - (time.time() % 1.0) + 0.05)
+
+
+async def _settle_loop() -> None:
+    while True:
+        try:
+            await refresh_bank()
+        except Exception as exc:  # noqa: BLE001
+            log.warning("bank: %s", exc)
+        await asyncio.sleep(30)
+        try:
+            await windows.settle()
+            await settle_trades()
+        except Exception as exc:  # noqa: BLE001
+            log.warning("settle: %s", exc)

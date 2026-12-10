@@ -323,6 +323,60 @@ def strike_for(slug: str, asset: str, start_ts: float) -> float | None:
     return v
 
 
+TWAP_SEC = 60.0             # Polymarket: страйк = средняя за 60 с до старта, итог = средняя за последние 60 с окна
+TWAP_MAX_GAP_SEC = 10.0     # дыра в точках дольше — среднюю не считаем (не гадаем)
+
+
+def points(asset: str, a: float, b: float) -> tuple[list, list]:
+    """Точки оракула (время, цена) на [a, b] — копии."""
+    key = asset.lower()
+    tss = _hist_ts.get(key)
+    if not tss:
+        return [], []
+    i, j = bisect.bisect_left(tss, a), bisect.bisect_right(tss, b)
+    return list(tss[i:j]), list(_hist_val[key][i:j])
+
+
+def twap(asset: str, a: float, b: float, max_gap: float = TWAP_MAX_GAP_SEC) -> float | None:
+    """Средняя по времени цена на [a, b]: между точками оракула — линейно; если первая точка позже a (последняя раньше
+    b) не больше чем на max_gap — её цена продлевается до края. Так Polymarket считает страйк и итог окон 5m/15m (на
+    архиве 20.10–09.12 совпало с официальным исходом в 100% окон, где итог отличается от страйка на ≥0.01%).
+    Нет точек, дыра дольше max_gap или b ≤ a — None."""
+    if b <= a:
+        return None
+    key = asset.lower()
+    tss = _hist_ts.get(key)
+    if not tss:
+        return None
+    vals = _hist_val[key]
+    lo = max(bisect.bisect_left(tss, a) - 1, 0)
+    hi = min(bisect.bisect_right(tss, b) + 1, len(tss))
+    T, V = tss[lo:hi], vals[lo:hi]
+    if not T or T[0] > a + max_gap or T[-1] < b - max_gap:
+        return None
+    for k in range(1, len(T)):
+        if T[k] > a and T[k - 1] < b and T[k] - T[k - 1] > max_gap:
+            return None
+
+    def val(t: float) -> float:
+        if t <= T[0]:
+            return V[0]
+        if t >= T[-1]:
+            return V[-1]
+        i = bisect.bisect_right(T, t)
+        t0, t1 = T[i - 1], T[i]
+        return V[i - 1] + (V[i] - V[i - 1]) * (t - t0) / (t1 - t0) if t1 > t0 else V[i]
+
+    knots = [a] + [t for t in T if a < t < b] + [b]
+    area = 0.0
+    prev_t, prev_v = knots[0], val(knots[0])
+    for t in knots[1:]:
+        v = val(t)
+        area += (prev_v + v) / 2.0 * (t - prev_t)
+        prev_t, prev_v = t, v
+    return area / (b - a)
+
+
 def source_of(asset: str) -> str | None:
     return _source.get(asset.lower())
 

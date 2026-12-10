@@ -1,0 +1,605 @@
+"""
+Телеграм: кнопочное меню бота стратегий и уведомления.
+
+/menu — главный экран: режим, по каждой стратегии — вкл/выкл, 🧪/🔴, монеты, ставка, итог за сегодня.
+  ⚡ Импульс / ↩️ Откат / 🕓 Фаворит 4h / 🔒 Замок — экран стратегии: вкл/выкл, 🧪 тест / 🔴 реально (с подтверждением),
+     монеты (нажатие — вкл/выкл), ставка ($ или % банка), параметры правила (✏️ — своё значение сообщением),
+     итоги, почему не было ставок.
+  📊 Статистика · 📤 Файлы (ставки, окна 5m с путём и стаканом до открытия, окна 4h) · ⚙️ Общие (стоп, банк)
+  🔴 Включить LIVE (с подтверждением) / 🧪 Выключить LIVE.
+Управлять может только чат из TELEGRAM_CHAT_ID. Изменения хранятся в базе.
+"""
+from __future__ import annotations
+import logging
+import re
+import time
+
+from telegram import Update, InlineKeyboardButton as Btn, InlineKeyboardMarkup
+from telegram.ext import Application, CommandHandler, CallbackQueryHandler, ContextTypes, MessageHandler, filters
+
+from config import settings
+from src import atr_feed, chainlink_feed, runtime_state, storage, strategies as S, windows
+
+log = logging.getLogger("telegram")
+
+_app: Application | None = None
+TG_TEXT_LIMIT = 4096
+_await: dict = {"kind": None}
+BACK = Btn("◀️ Назад", callback_data="m")
+STAKE_PRESETS = {"imp": (3, 5, 10, 20), "reb": (2, 3, 5, 10), "f4": (5, 10, 20, 50), "lock": (5, 10, 20, 50)}
+STOP_PRESETS = (0, 25, 50, 100)
+
+# Что показал архив 20.10–09.12 (ставка $1, комиссия тейкера учтена) — для экранов стратегий
+BACKTEST = {
+    "imp": "Архив 20.10–09.12 (50 дней): BTC 175 ставок +11.1% на ставку, ETH 151 +6.0%, BNB 113 +8.3%, HYPE 116 "
+           "+12.2% (обе половины периода в плюсе); SOL +1.7%, XRP −3%, DOGE −2.6% — выключены. Выигрывает ~72% при "
+           "средней цене 0.67. С проскальзыванием 1¢ — около +7.7%.",
+    "reb": "Архив 20.10–09.12 при покупке по 0.52 (порог +0.3%): BTC ~10 входов в день, DOWN 58.7% (+10.6% на ставку), "
+           "ETH 11.6/день 60.7% (+16.3%), BNB 7.4/день 56.4% (+7.9%), DOGE 13.2/день 55.3% (+5.8%); SOL, XRP, HYPE — "
+           "+2…+4%. Цена важна: по 0.53 — на ~2 п.п. хуже, по 0.55 — на ~6. Какая цена бывает до открытия, бот пишет "
+           "в окна (pre) — смотри в тесте.",
+    "f4": "Отчёт сканера (31 день, 1288 рынков 4h): за 40 мин при отрыве ≥1.0% выигрывает ведущая сторона в 99.2%, за "
+          "20 мин ≥0.5% — 99.1%, за 10 мин ≥0.35% — 99.5%. При цене 0.97 это ~+2% на ставку (как у Valet17). "
+          "Цен 4h в архиве нет — бот пишет путь 4h, смотри в тесте.",
+    "lock": "Как hanbaoji888 (его сторона = лидер по формуле Polymarket в 97–98% сделок). Архив 20.10–09.12, BTC+ETH, "
+            "за 15–6 с, ask 0.95–0.99: 661 ставка (13 в день), проиграно 10 (1 из 66), +1.27% на ставку, обе половины "
+            "периода в плюсе; BTC +1.6%, ETH +0.9%, SOL +1.5%; XRP, BNB, DOGE, HYPE — в минусе. Главное — скорость: "
+            "если входить на 2 с позже, купить удаётся лишь в 29% случаев и уже в минус. Поэтому ордера подписаны "
+            "заранее, а тест пишет, держится ли цена через 0.5 и 1 с. Проверять — реальными ставками по $5.",
+}
+
+
+def _fit(text: str) -> str:
+    return text if len(text) <= TG_TEXT_LIMIT else text[:TG_TEXT_LIMIT - 2].rstrip() + "\n…"
+
+
+def _menu(*rows) -> InlineKeyboardMarkup:
+    return InlineKeyboardMarkup([list(r) for r in rows if r])
+
+
+def _mark(ok: bool) -> str:
+    return "✅ " if ok else ""
+
+
+def _same(a: float, b: float) -> bool:
+    return abs(float(a) - float(b)) < 1e-9
+
+
+def _assets(p: str) -> list[str]:
+    return settings.ASSETS_4H if p == "f4" else settings.ASSETS
+
+
+# ------------------------------------------------------------ главное ----
+
+def strat_line(p: str) -> str:
+    st = "✅" if S.on(p) else "⏸"
+    mode = "🔴" if S.live(p) else "🧪"
+    coins = " ".join(a.upper() for a in S.coins(p)) or "монет нет"
+    return f"{S.META[p]['name']}: {st} {mode} · {coins} · {S.stake_text(p)} · сегодня: {S.day_text(p)}"
+
+
+def warnings() -> list[str]:
+    now = time.time()
+    out = []
+    if not any(chainlink_feed.latest(a, now)[0] is not None and (chainlink_feed.latest(a, now)[1] or 99) < 30
+               for a in settings.ASSETS):
+        out.append("⚠️ Нет свежей цены Chainlink — ставок не будет.")
+    if not any(atr_feed.get(a, now) for a in settings.ASSETS):
+        out.append("⚠️ Нет ATR с Binance — ⚡ Импульс не войдёт.")
+    if not settings.USE_LIVE_BOOK_STREAM:
+        out.append("⚠️ USE_LIVE_BOOK_STREAM=false — без живого стакана ставок не будет.")
+    return out
+
+
+def main_text() -> str:
+    b, src = S.bank()
+    stop = float(runtime_state.get("stop") or 0)
+    lines = ["🤖 Бот стратегий Polymarket Up/Down", "", "Режим: " + S.mode_text()]
+    lines += [strat_line(p) for p in S.ORDER]
+    lines.append((f"Банк: ${b:.2f} ({src})" if b is not None else f"Банк: {src}")
+                 + (f" · дневной стоп реальных −${stop:g}" if stop > 0 else " · без дневного стопа"))
+    why = S.live_blocked() if not runtime_state.get("dry_run") else None
+    if why and any(S.on(p) and S.live(p) for p in S.ORDER):
+        lines.append(f"⚠️ Реальные ставки сейчас не уходят: {why}")
+    lines.append(windows.status_line())
+    lines += warnings()
+    return "\n".join(lines)
+
+
+def main_markup() -> InlineKeyboardMarkup:
+    live_btn = (Btn("🔴 Включить LIVE", callback_data="lv") if runtime_state.get("dry_run")
+                else Btn("🧪 Выключить LIVE (в DRY RUN)", callback_data="lv"))
+    strat = [Btn(S.META[p]["short"], callback_data=f"s:{p}") for p in S.ORDER]
+    return _menu(
+        tuple(strat[:2]), tuple(strat[2:4]), tuple(strat[4:]),
+        (Btn("📊 Статистика", callback_data="st"), Btn("📤 Файлы", callback_data="fx"),
+         Btn("⚙️ Общие", callback_data="g")),
+        (live_btn,),
+        (Btn("🔄 Обновить", callback_data="m"),),
+    )
+
+
+NO_KEY_TEXT = ("❌ Нет POLY_PRIVATE_KEY — реальные ордера невозможны. Добавь ключ отдельного кошелька в переменные "
+               "окружения и перезапусти бота.")
+
+
+def confirm_live_text() -> str:
+    live_s = [S.META[p]["name"] for p in S.ORDER if S.on(p) and S.live(p)]
+    lines = ["⚠️ Включить LIVE? Реальные ордера пойдут по стратегиям, у которых 🔴 реально:",
+             ", ".join(live_s) if live_s else "сейчас ни одной — все в 🧪 тесте (LIVE ничего не изменит, пока не "
+                                               "переключишь стратегию в 🔴)."]
+    stop = float(runtime_state.get("stop") or 0)
+    lines.append(f"Дневной стоп: −${stop:g}." if stop > 0 else "Дневного стопа нет (⚙️ Общие).")
+    return "\n".join(lines)
+
+
+# ---------------------------------------------------------- стратегия ----
+
+PARAMS = {
+    "imp": (("win", "⏱ Окно"), ("price", "💲 Цена"), ("atr", "📏 ATR"), ("mom", "🚀 Ход")),
+    "reb": (("win", "⏱ Окно"), ("up", "📈 Порог %"), ("pmax", "💲 Цена ≤")),
+    "f4": (("tiers", "📶 Ступени"), ("price", "💲 Цена"), ("minleft", "⏱ Не позже")),
+    "lock": (("win", "⏱ Окно"), ("price", "💲 Цена"), ("gap", "📏 Зазор"), ("tries", "🔁 Попытки")),
+}
+PROMPTS = {
+    ("imp", "win"): "✏️ Участок входа ⚡ — секунд до конца окна 5m: «3:40-1:00» или «220-60».",
+    ("imp", "price"): "✏️ Цена ведущей стороны ⚡: «0.55-0.72». На архиве выше 0.72 рынок оценивает ход честно.",
+    ("imp", "atr"): "✏️ Отрыв от страйка ⚡, ATR — например «1.5» (0 — без условия).",
+    ("imp", "mom"): "✏️ Ход цены за 20 с в сторону ставки ⚡, % — например «0.03» (0 — без условия).",
+    ("reb", "win"): "✏️ Участок входа ↩️ — секунд до ОТКРЫТИЯ следующего окна: «4:00-1:00» или «240-60».",
+    ("reb", "up"): "✏️ Порог ↩️: насколько текущее окно должно быть выше своего страйка, % — например «0.3».",
+    ("reb", "pmax"): "✏️ Самая высокая цена DOWN следующего окна ↩️ — например «0.52».",
+    ("f4", "tiers"): "✏️ Ступени 🕓 «минут до конца:отрыв %» через запятую — например «40:1.0, 20:0.5, 10:0.35».",
+    ("f4", "price"): "✏️ Цена ведущей стороны 🕓: «0.85-0.97».",
+    ("f4", "minleft"): "✏️ Не входить 🕓 позже, чем за … до конца: «2:00» или «120».",
+    ("lock", "win"): "✏️ Участок входа 🔒 — секунд до конца окна 5m: «15-6». На архиве лучше всего 15–6 (с 18 с уже хуже).",
+    ("lock", "price"): "✏️ Цена лидера 🔒: «0.95-0.99». Верхняя граница — потолок ордера (по ней подписываем заранее).",
+    ("lock", "gap"): "✏️ Зазор 🔒: насколько прогноз итоговой средней должен отличаться от средней на старте, % — например "
+                     "«0.002» (0 — без условия; на архиве с 0.002 — меньше ставок, проигрышей чуть реже).",
+    ("lock", "tries"): "✏️ Попыток купить 🔒 за окно, если ордер не исполнился (1–5). Столько ордеров и подписываем заранее "
+                       "на каждую сторону.",
+    ("all", "usd"): "✏️ Ставка в $ — например «5» (от 1 до 1000). Реальная — не меньше 5 акций.",
+    ("all", "pct"): "✏️ Ставка в % банка — например «2» (от 0.1 до 100). Банк — баланс кошелька, а если не "
+                    "читается — заданный в ⚙️ Общих; неизвестен — фиксированная $.",
+    ("g", "stop"): "✏️ Дневной стоп реальных ставок, $ — например «50» (0 — без стопа).",
+    ("g", "bank"): "✏️ Банк вручную, $ — для ставок в % банка, если баланс кошелька не читается (0 — не задан).",
+}
+
+
+def _current(p: str, kind: str) -> str:
+    g = runtime_state.get
+    return {
+        ("imp", "win"): f"{S.mmss(g('imp_from'))}–{S.mmss(g('imp_to'))}",
+        ("imp", "price"): f"{g('imp_pmin'):.2f}–{g('imp_pmax'):.2f}",
+        ("imp", "atr"): f"{g('imp_atr'):g}", ("imp", "mom"): f"{g('imp_mom'):g}%",
+        ("reb", "win"): f"{S.mmss(g('reb_from'))}–{S.mmss(g('reb_to'))}",
+        ("reb", "up"): f"+{g('reb_up'):g}%", ("reb", "pmax"): f"{g('reb_pmax'):.2f}",
+        ("f4", "tiers"): g("f4_tiers"), ("f4", "price"): f"{g('f4_pmin'):.2f}–{g('f4_pmax'):.2f}",
+        ("f4", "minleft"): S.mmss(g("f4_min_left")),
+        ("lock", "win"): f"{g('lock_from')}–{g('lock_to')} с", ("lock", "price"): f"{g('lock_pmin'):.2f}–{g('lock_pmax'):.2f}",
+        ("lock", "gap"): f"{g('lock_gap'):g}%" if g("lock_gap") else "без условия", ("lock", "tries"): f"{g('lock_tries')}",
+        ("g", "stop"): f"−${g('stop'):g}" if g("stop") else "без стопа",
+        ("g", "bank"): f"${g('bank_manual'):g}" if g("bank_manual") else "не задан",
+    }.get((p, kind), S.stake_text(p) if kind in ("usd", "pct") and p in S.META else "")
+
+
+def strat_text(p: str, head: str = "") -> str:
+    m = S.META[p]
+    coins = " ".join(f"{a.upper()} {'✅' if a in S.coins(p) else '⏸'}" for a in _assets(p))
+    lines = ([head, ""] if head else []) + [
+        m["name"],
+        f"Сейчас: {'✅ включена' if S.on(p) else '⏸ выключена'} · {'🔴 реально' if S.live(p) else '🧪 только тест'}",
+        f"Правило: {S.rule_text(p)}",
+        f"Монеты: {coins}",
+        f"Ставка: {S.stake_text(p)} (реальная — не меньше 5 акций)",
+        "",
+        BACKTEST[p],
+        "",
+        S.stats_line("Тест всего", S.trade_stats(0, False, p)),
+        "Сегодня (UTC): " + S.day_text(p),
+    ]
+    real = S.trade_stats(0, True, p)
+    if real["bets"] or real["skipped"] or S.live(p):
+        lines.append(S.stats_line("Реальные всего", real) + (f" (не купилось: {real['skipped']})" if real["skipped"] else ""))
+    note = S._live_note.get(p) if hasattr(S, "_live_note") else None
+    if S.live(p) and note and note.get("why"):
+        lines.append(f"⚠️ Последняя реальная не пошла: {note['why']}")
+    if p == "lock":
+        from src import presign
+        lines.append("Предподпись ордеров: " + presign.status_text(settings.LOCK_PRESIGN))
+        lines += S.lock_lines()
+    w = S.why_lines(p)
+    if w:
+        lines += ["Окна без ставки (с запуска, главные причины):"] + w
+    lines += ["", "Тест — по живому стакану, с комиссией тейкера; реальные — только когда здесь 🔴 и бот в 🔴 LIVE."]
+    return "\n".join(lines)
+
+
+def strat_markup(p: str) -> InlineKeyboardMarkup:
+    coins = [Btn(f"{a.upper()} {'✅' if a in S.coins(p) else '⏸'}", callback_data=f"c:{p}:{a}") for a in _assets(p)]
+    mode, usd = runtime_state.get(f"{p}_mode"), runtime_state.get(f"{p}_stake")
+    rows = [
+        (Btn("✅ включена" if S.on(p) else "⏸ выключена", callback_data=f"t:{p}"),
+         Btn("🔴 реально" if S.live(p) else "🧪 тест", callback_data=f"l:{p}")),
+        tuple(coins[:4]), tuple(coins[4:]),
+        tuple(Btn(_mark(mode == "usd" and _same(usd, v)) + f"${v:g}", callback_data=f"u:{p}:{v:g}")
+              for v in STAKE_PRESETS[p]) + (Btn("✏️ $", callback_data=f"in:{p}:usd"),),
+        (Btn(_mark(mode == "pct") + f"✏️ % банка ({runtime_state.get(f'{p}_pct'):g}%)", callback_data=f"in:{p}:pct"),),
+        tuple(Btn(label, callback_data=f"in:{p}:{kind}") for kind, label in PARAMS[p]),
+        (Btn("🔄 Обновить", callback_data=f"s:{p}"), BACK),
+    ]
+    return _menu(*rows)
+
+
+def confirm_strat_live_text(p: str) -> str:
+    lines = [f"⚠️ Включить реальные ставки {S.META[p]['name']}?", "",
+             f"Монеты: {', '.join(a.upper() for a in S.coins(p)) or 'нет'}; ставка {S.stake_text(p)} (не меньше 5 акций).",
+             f"Правило: {S.rule_text(p)}."]
+    if p == "lock":
+        lines.append("Ордера подписываются заранее (за ~45 с до конца окна), в момент сигнала — только отправка FAK по "
+                     f"≤{runtime_state.get('lock_pmax'):.2f}. Каждая попытка — в файле lock_attempts (📤 Файлы).")
+    if runtime_state.get("dry_run"):
+        lines.append("Бот сейчас в 🧪 DRY RUN — реальные пойдут после «🔴 Включить LIVE» в главном меню.")
+    if not settings.POLY_PRIVATE_KEY:
+        lines.append("Нет POLY_PRIVATE_KEY — реальных ордеров не будет, пока не добавишь ключ.")
+    return "\n".join(lines)
+
+
+# -------------------------------------------------------------- ввод ----
+
+_OFF = ("нет", "без", "выкл", "off", "no")
+_NUM = r"\d+(?:[.,]\d+)?"
+
+
+def _numbers(text: str) -> list[float]:
+    return [float(x.replace(",", ".")) for x in re.findall(_NUM, text or "")]
+
+
+def parse_number(text: str, lo: float, hi: float, allow_off: bool = True) -> float:
+    low = (text or "").strip().lower()
+    if allow_off and any(low.startswith(w) for w in _OFF):
+        return 0.0
+    vals = _numbers(low)
+    if len(vals) != 1:
+        raise ValueError("нужно одно число")
+    if not lo <= vals[0] <= hi:
+        raise ValueError(f"{vals[0]:g} — вне пределов {lo:g}–{hi:g}")
+    return vals[0]
+
+
+def parse_range(text: str, lo: float, hi: float) -> tuple[float, float]:
+    vals = _numbers(text)
+    vals = [v / 100 if v > 1 else v for v in vals]
+    if len(vals) != 2:
+        raise ValueError("нужны две цены — например «0.55-0.72»")
+    a, b = sorted(vals)
+    if a < lo or b > hi:
+        raise ValueError(f"цены вне {lo:.2f}–{hi:.2f}")
+    return a, b
+
+
+def parse_secs(text: str) -> list[int]:
+    toks = re.findall(r"\d{1,2}:\d{2}|\d+", text or "")
+    out = []
+    for t in toks:
+        if ":" in t:
+            m, s = t.split(":")
+            out.append(int(m) * 60 + int(s))
+        else:
+            out.append(int(t))
+    return out
+
+
+def apply_input(p: str, kind: str, text: str) -> str:
+    rs = runtime_state
+    if kind == "usd":
+        v = parse_number(text.replace("$", ""), *rs.STAKE_LIMITS, allow_off=False)
+        rs.set(f"{p}_stake", v)
+        rs.set(f"{p}_mode", "usd")
+        return f"✅ Ставка {S.META[p]['short']}: ${v:g}."
+    if kind == "pct":
+        v = parse_number(text.replace("%", ""), *rs.PCT_LIMITS, allow_off=False)
+        rs.set(f"{p}_pct", v)
+        rs.set(f"{p}_mode", "pct")
+        return f"✅ Ставка {S.META[p]['short']}: {S.stake_text(p)}."
+    if kind == "win" and p in ("imp", "reb"):
+        secs = parse_secs(text)
+        if len(secs) != 2:
+            raise ValueError("нужно два времени — например «3:40-1:00»")
+        hi, lo = max(secs), min(secs)
+        if not (5 <= lo < hi <= 295):
+            raise ValueError("время от 0:05 до 4:55")
+        rs.set(f"{p}_from", hi)
+        rs.set(f"{p}_to", lo)
+        return f"✅ Участок входа {S.META[p]['short']}: {S.mmss(hi)}–{S.mmss(lo)}."
+    if kind == "win" and p == "lock":
+        secs = parse_secs(text)
+        if len(secs) != 2:
+            raise ValueError("нужно два числа секунд — например «15-6»")
+        hi, lo = max(secs), min(secs)
+        if not (2 <= lo < hi <= 60):
+            raise ValueError("секунды от 2 до 60")
+        rs.set("lock_from", hi)
+        rs.set("lock_to", lo)
+        return f"✅ Участок входа 🔒: {hi}–{lo} с до конца."
+    if p == "lock" and kind == "gap":
+        rs.set("lock_gap", parse_number(text.replace("%", ""), 0, 1))
+        return "✅ Зазор 🔒: " + (f"≥{rs.get('lock_gap'):g}%." if rs.get("lock_gap") else "без условия.")
+    if p == "lock" and kind == "tries":
+        v = parse_number(text, 1, 5, allow_off=False)
+        rs.set("lock_tries", int(v))
+        return f"✅ Попыток 🔒 за окно: {rs.get('lock_tries')}."
+    if kind == "price" and p in ("imp", "f4", "lock"):
+        a, b = parse_range(text, *rs.PRICE_LIMITS)
+        rs.set(f"{p}_pmin", a)
+        rs.set(f"{p}_pmax", b)
+        return f"✅ Цена {S.META[p]['short']}: {a:.2f}–{b:.2f}."
+    if p == "imp" and kind == "atr":
+        rs.set("imp_atr", parse_number(text.replace("ATR", "").replace("atr", ""), 0, 20))
+        return f"✅ Отрыв ⚡: ≥{rs.get('imp_atr'):g} ATR."
+    if p == "imp" and kind == "mom":
+        rs.set("imp_mom", parse_number(text.replace("%", ""), 0, 5))
+        return f"✅ Ход ⚡: ≥{rs.get('imp_mom'):g}% за 20 с."
+    if p == "reb" and kind == "up":
+        rs.set("reb_up", parse_number(text.replace("%", "").replace("+", ""), 0, 5))
+        return f"✅ Порог ↩️: текущее окно ≥+{rs.get('reb_up'):g}%."
+    if p == "reb" and kind == "pmax":
+        v = parse_number(text, 0, 99, allow_off=False)
+        v = v / 100 if v > 1 else v
+        if not 0.3 <= v <= 0.9:
+            raise ValueError("цена от 0.30 до 0.90")
+        rs.set("reb_pmax", v)
+        return f"✅ Цена ↩️: DOWN не дороже {v:.2f}."
+    if p == "f4" and kind == "tiers":
+        rs.set("f4_tiers", text)
+        return f"✅ Ступени 🕓: {rs.get('f4_tiers')}."
+    if p == "f4" and kind == "minleft":
+        secs = parse_secs(text)
+        if len(secs) != 1 or not 0 <= secs[0] <= 3600:
+            raise ValueError("одно время до 60:00 — например «2:00»")
+        rs.set("f4_min_left", secs[0])
+        return f"✅ 🕓 не позже {S.mmss(secs[0])} до конца."
+    if p == "g" and kind == "stop":
+        rs.set("stop", parse_number(text.replace("$", ""), 0, 100000))
+        return "✅ Дневной стоп: " + (f"−${rs.get('stop'):g}." if rs.get("stop") else "выключен.")
+    if p == "g" and kind == "bank":
+        rs.set("bank_manual", parse_number(text.replace("$", ""), 0, 1_000_000))
+        return "✅ Банк вручную: " + (f"${rs.get('bank_manual'):g}." if rs.get("bank_manual") else "не задан.")
+    raise ValueError("неизвестная настройка")
+
+
+def prompt_text(p: str, kind: str, head: str = "") -> str:
+    key = (p, kind) if (p, kind) in PROMPTS else ("all", kind)
+    return ((head + "\n\n") if head else "") + PROMPTS[key] + f"\nСейчас: {_current(p, kind)}."
+
+
+def _back_for(p: str) -> str:
+    return "g" if p == "g" else f"s:{p}"
+
+
+def handle_text(text: str) -> tuple[str, InlineKeyboardMarkup]:
+    kind = _await.get("kind")
+    if not kind:
+        return main_text(), main_markup()
+    p, k = kind
+    try:
+        head = apply_input(p, k, text)
+    except ValueError as exc:
+        return (prompt_text(p, k, f"⚠️ Не понял: {exc}. Попробуй ещё раз или нажми «Отмена»."),
+                _menu((Btn("❌ Отмена", callback_data=_back_for(p)),)))
+    _await["kind"] = None
+    if p == "g":
+        return general_text(head), general_markup()
+    return strat_text(p, head), strat_markup(p)
+
+
+# ----------------------------------------------------------- общие ----
+
+def general_text(head: str = "") -> str:
+    b, src = S.bank()
+    stop = float(runtime_state.get("stop") or 0)
+    lines = ([head, ""] if head else []) + [
+        "⚙️ Общие настройки",
+        f"Режим: {S.mode_text()}",
+        f"Дневной стоп реальных (все стратегии вместе): " + (f"−${stop:g}" if stop > 0 else "выключен")
+        + f"; сегодня реальные {S.today_live_pnl():+.2f} $",
+        (f"Банк для ставок в %: ${b:.2f} ({src})" if b is not None else f"Банк для ставок в %: {src}")
+        + (f"; вручную ${runtime_state.get('bank_manual'):g}" if runtime_state.get("bank_manual") else ""),
+        f"Ключ кошелька: {'есть' if settings.POLY_PRIVATE_KEY else 'нет — только тест'}",
+    ]
+    if storage.DB_WAS_NEW:
+        lines.append("⚠️ База создана при этом запуске. Если бот уже работал — подключи постоянный том на /app/data, "
+                     "иначе каждый деплой стирает настройки и историю.")
+    return "\n".join(lines)
+
+
+def general_markup() -> InlineKeyboardMarkup:
+    stop = float(runtime_state.get("stop") or 0)
+    return _menu(
+        tuple(Btn(_mark(_same(stop, v)) + (f"стоп ${v:g}" if v else "без стопа"), callback_data=f"gs:{v:g}")
+              for v in STOP_PRESETS) + (Btn("✏️ стоп", callback_data="in:g:stop"),),
+        (Btn("✏️ банк вручную", callback_data="in:g:bank"),),
+        (Btn("🔄 Обновить", callback_data="g"), BACK),
+    )
+
+
+# --------------------------------------------------------- статистика ----
+
+def stats_text() -> str:
+    now = time.time()
+    day = int(now // 86400) * 86400
+    lines = ["📊 Статистика (тест — по живому стакану)"]
+    for p in S.ORDER:
+        lines += ["", S.META[p]["name"] + (" (выключена)" if not S.on(p) else "")]
+        lines.append("  " + S.stats_line("Тест всего", S.trade_stats(0, False, p)))
+        lines.append("  " + S.stats_line("Тест сегодня", S.trade_stats(day, False, p)))
+        for a in _assets(p):
+            st = S.trade_stats(0, False, p, a)
+            if st["bets"]:
+                lines.append("    " + S.stats_line(a.upper(), st))
+        real = S.trade_stats(0, True, p)
+        if real["bets"] or real["skipped"]:
+            lines.append("  " + S.stats_line("Реальные всего", real))
+            lines.append("  " + S.stats_line("Реальные сегодня", S.trade_stats(day, True, p)))
+        if p == "lock":
+            lines += ["  " + x for x in S.lock_lines()]
+    lines += ["", windows.status_line()]
+    return "\n".join(lines)
+
+
+# ------------------------------------------------------------ кнопки ----
+
+def _float(s: str) -> float | None:
+    try:
+        return float(s)
+    except ValueError:
+        return None
+
+
+async def handle(data: str) -> tuple[str, InlineKeyboardMarkup]:
+    parts = data.split(":")
+    cmd = parts[0]
+    if cmd == "in" and len(parts) == 3 and (parts[1] in S.META or parts[1] == "g"):
+        p, kind = parts[1], parts[2]
+        if (p, kind) in PROMPTS or (p in S.META and kind in ("usd", "pct")):
+            _await["kind"] = (p, kind)
+            return prompt_text(p, kind), _menu((Btn("❌ Отмена", callback_data=_back_for(p)),))
+    _await["kind"] = None
+    if cmd == "s" and len(parts) == 2 and parts[1] in S.META:
+        return strat_text(parts[1]), strat_markup(parts[1])
+    if cmd in ("t", "l", "ly", "c", "u") and len(parts) >= 2 and parts[1] in S.META:
+        p, head = parts[1], ""
+        if cmd == "t":
+            runtime_state.set(f"{p}_on", not S.on(p))
+            head = f"{S.META[p]['name']}: " + ("✅ включена." if S.on(p) else "⏸ выключена — ни тестовых, ни реальных.")
+        elif cmd == "l":
+            if not S.live(p):
+                return confirm_strat_live_text(p), _menu((Btn("✅ Да, реально", callback_data=f"ly:{p}"),
+                                                          Btn("❌ Отмена", callback_data=f"s:{p}")))
+            runtime_state.set(f"{p}_live", False)
+            head = f"{S.META[p]['name']}: 🧪 только тест."
+        elif cmd == "ly" and not S.live(p):
+            runtime_state.set(f"{p}_live", True)
+            head = f"{S.META[p]['name']}: 🔴 реально" + (" — пойдут после «🔴 Включить LIVE»." if runtime_state.get("dry_run")
+                                                          else ".")
+        elif cmd == "c" and len(parts) == 3 and parts[2] in _assets(p):
+            now_on = runtime_state.toggle_coin(p, parts[2])
+            head = f"{parts[2].upper()}: {'✅ включена' if now_on else '⏸ выключена'} в {S.META[p]['short']}."
+        elif cmd == "u" and len(parts) == 3:
+            v = _float(parts[2])
+            if v is not None and any(_same(v, x) for x in STAKE_PRESETS[p]):
+                runtime_state.set(f"{p}_stake", v)
+                runtime_state.set(f"{p}_mode", "usd")
+                head = f"✅ Ставка {S.META[p]['short']}: ${v:g}."
+        return strat_text(p, head), strat_markup(p)
+    if cmd == "st":
+        return stats_text(), _menu((Btn("🔄 Обновить", callback_data="st"), BACK))
+    if cmd == "fx":
+        from src import reporting
+        n = await reporting.send_all()
+        return (f"📤 Отправил файлов: {n}." if n else "📤 Пока нечего отправлять.") + "\n\n" + main_text(), main_markup()
+    if cmd == "g":
+        return general_text(), general_markup()
+    if cmd == "gs" and len(parts) == 2:
+        v = _float(parts[1])
+        if v is not None and any(_same(v, x) for x in STOP_PRESETS):
+            runtime_state.set("stop", v)
+        return general_text("✅ Дневной стоп: " + (f"−${v:g}." if v else "выключен.")), general_markup()
+    if cmd == "lv":
+        if runtime_state.get("dry_run"):
+            if not settings.POLY_PRIVATE_KEY:
+                return NO_KEY_TEXT, main_markup()
+            return confirm_live_text(), _menu((Btn("✅ Да, LIVE", callback_data="lvy"), Btn("❌ Отмена", callback_data="m")))
+        runtime_state.set("dry_run", True)
+        return "🧪 DRY RUN — реальных ордеров нет.\n\n" + main_text(), main_markup()
+    if cmd == "lvy":
+        if not settings.POLY_PRIVATE_KEY:
+            return NO_KEY_TEXT, main_markup()
+        runtime_state.set("dry_run", False)
+        return "🔴 LIVE включён.\n\n" + main_text(), main_markup()
+    return main_text(), main_markup()
+
+
+# ----------------------------------------------------------- Telegram ----
+
+def _owner_chat_id() -> int | None:
+    try:
+        return int(str(settings.TELEGRAM_CHAT_ID).strip())
+    except (TypeError, ValueError):
+        return None
+
+
+def _is_owner(update: Update) -> bool:
+    owner = _owner_chat_id()
+    if owner is None:
+        return True
+    chat = getattr(update, "effective_chat", None)
+    return chat is not None and getattr(chat, "id", None) == owner
+
+
+async def _cmd_menu(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    if not _is_owner(update):
+        return
+    _await["kind"] = None
+    await update.message.reply_text(_fit(main_text()), reply_markup=main_markup())
+
+
+async def _cmd_stats(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    if not _is_owner(update):
+        return
+    await update.message.reply_text(_fit(stats_text()))
+
+
+async def _on_text(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    if not _is_owner(update) or update.message is None:
+        return
+    text, markup = handle_text(update.message.text or "")
+    await update.message.reply_text(_fit(text), reply_markup=markup)
+
+
+async def _on_callback(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    query = update.callback_query
+    await query.answer()
+    if not _is_owner(update):
+        return
+    text, markup = await handle(query.data or "m")
+    try:
+        await query.edit_message_text(_fit(text), reply_markup=markup)
+    except Exception as exc:  # noqa: BLE001 — повторное нажатие той же кнопки: «message is not modified»
+        if "not modified" not in str(exc).lower():
+            raise
+
+
+def build_app() -> Application:
+    global _app
+    _app = Application.builder().token(settings.TELEGRAM_BOT_TOKEN).build()
+    for name in ("start", "menu", "status"):
+        _app.add_handler(CommandHandler(name, _cmd_menu))
+    _app.add_handler(CommandHandler("stats", _cmd_stats))
+    _app.add_handler(CallbackQueryHandler(_on_callback))
+    _app.add_handler(MessageHandler(filters.TEXT & ~filters.COMMAND, _on_text))
+    return _app
+
+
+def startup_text(forced_dry: bool = False) -> str:
+    lines = ["🤖 Бот стратегий запущен.", "Режим: " + S.mode_text()] + [strat_line(p) for p in S.ORDER]
+    if forced_dry:
+        lines.append("⚠️ Был сохранён LIVE, но POLY_PRIVATE_KEY не задан — откатил в DRY RUN.")
+    if storage.DB_WAS_NEW:
+        lines.append(f"⚠️ База создана заново ({settings.DB_PATH}). Если бот уже работал — данные не сохраняются между "
+                     "деплоями: подключи постоянный том (Persistent Storage) на /app/data.")
+    lines.append("/menu — управление, /stats — статистика.")
+    return "\n".join(lines)
+
+
+async def notify(text: str) -> None:
+    if not settings.TELEGRAM_BOT_TOKEN or not settings.TELEGRAM_CHAT_ID or _app is None:
+        return
+    await _app.bot.send_message(chat_id=settings.TELEGRAM_CHAT_ID, text=_fit(text))
+
+
+async def send_document(path: str, caption: str | None) -> None:
+    if not settings.TELEGRAM_BOT_TOKEN or not settings.TELEGRAM_CHAT_ID or _app is None:
+        return
+    with open(path, "rb") as f:
+        await _app.bot.send_document(chat_id=settings.TELEGRAM_CHAT_ID, document=f, caption=caption)

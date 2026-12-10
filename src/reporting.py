@@ -1,13 +1,15 @@
 """
-Отчёт раз в REPORT_INTERVAL_HOURS — два файла в Telegram:
-  *_windows.zip — окна 5m всех монет (и выключенных тоже): страйк, путь цены
-                  [секунд до конца, ask UP, ask DOWN, цена Chainlink, ATR] и исходы;
-                  CSV внутри zip — путь занимает много места;
-  *_trades.csv  — ставки ⏱ (тестовые и реальные);
-  *_addons.csv  — ➕ докупки на откате (тестовые и реальные), если за период были.
-В каждом — период и 30 минут прошлого (окна за это время уже с исходами).
-Кнопка 📤 Файлы — всё, что в базе: окна по дням, частями до ~40 МБ.
-Момент последнего отчёта хранится в bot_settings — переживает рестарт.
+Файлы в Telegram.
+  📤 Файлы (кнопка) — всё, что в базе:
+    *_trades.csv     — ставки всех стратегий (тестовые и реальные; стратегия — колонка strategy);
+    *_windows.zip    — окна 5m по дням: страйк, путь [секунд до конца, ask UP, ask DOWN, цена Chainlink, ATR, bid UP,
+                       bid DOWN, объёмы], стакан до открытия pre [секунд до открытия, ask UP, ask DOWN, bid UP, bid DOWN,
+                       объём ask UP, объём ask DOWN] и исходы; части до ~40 МБ;
+    *_windows4h.csv  — окна 4h: страйк, путь за последние 45 мин [секунд до конца, ask UP, ask DOWN, цена, bid UP,
+                       bid DOWN], исход;
+    *_lock_attempts.csv — попытки 🔒 Замка: тест/реально, готовый ордер или обычный, задержка ответа биржи (мс),
+                       от сигнала (мс), исполнилось ли и почём, ask лидера через 0.5 и 1 с после сигнала.
+  Раз в сутки (в REPORT_HOUR_UTC) — итог за прошедшие сутки по стратегиям и файл ставок за них.
 """
 from __future__ import annotations
 import asyncio
@@ -19,32 +21,16 @@ import time
 import zipfile
 
 from config import settings
-from src import late_bot, storage, telegram_notify
+from src import runtime_state, storage, strategies as S
 
 log = logging.getLogger("reporting")
 
-_LAST_REPORT_KEY = "last_report_ts"
-OVERLAP_SEC = 30 * 60
 DAY = 86400
-# Telegram отклоняет подпись к файлу длиннее 1024 символов (считает в UTF-16)
-CAPTION_LIMIT = 1024
-# Бот может прислать файл до 50 МБ — режем окна на части
 ZIP_PART_LIMIT = 40 * 1024 * 1024
+CAPTION_LIMIT = 1000
 
 
-def _caption_len(text: str) -> int:
-    return len(text.encode("utf-16-le")) // 2
-
-
-def _fit_caption(text: str, limit: int = CAPTION_LIMIT) -> str:
-    if _caption_len(text) <= limit:
-        return text
-    while text and _caption_len(text) > limit - 1:
-        text = text[:-1]
-    return text + "…"
-
-
-def _csv_bytes(columns: list[str], rows: list[tuple]) -> bytes:
+def _csv_bytes(columns: list[str], rows: list) -> bytes:
     buf = io.StringIO()
     w = csv.writer(buf)
     w.writerow(columns)
@@ -52,136 +38,113 @@ def _csv_bytes(columns: list[str], rows: list[tuple]) -> bytes:
     return buf.getvalue().encode("utf-8")
 
 
-def _write_csv(path: str, columns: list[str], rows: list[tuple]) -> None:
+def _write(path: str, data: bytes) -> str:
     os.makedirs(os.path.dirname(path) or ".", exist_ok=True)
     with open(path, "wb") as f:
-        f.write(_csv_bytes(columns, rows))
+        f.write(data)
+    return path
 
 
-def zip_windows(base: str, since_ts: int, until_ts: int) -> tuple[list[str], int]:
-    """Окна [since_ts, until_ts) — в zip (CSV по UTC-дням; новая часть, если зип больше
-    ZIP_PART_LIMIT). Возвращает (пути к zip, сколько окон)."""
-    os.makedirs(os.path.dirname(base) or ".", exist_ok=True)
-    paths: list[str] = []
-    n = 0
-    zf = None
-    tag = os.path.basename(base)
-    t = int(since_ts)
-    try:
-        while t < until_ts:
-            t_end = min(int(until_ts), (t // DAY + 1) * DAY)
-            rows = storage.windows_export(t, t_end)
-            if rows:
-                if zf is None:
-                    path = f"{base}_windows" + (f"_{len(paths) + 1}" if paths else "") + ".zip"
-                    zf = zipfile.ZipFile(path, "w", compression=zipfile.ZIP_DEFLATED)
-                    paths.append(path)
-                zf.writestr(f"{tag}_windows_{time.strftime('%Y%m%d', time.gmtime(t))}.csv",
-                            _csv_bytes(storage.WINDOW_COLUMNS, rows))
-                n += len(rows)
-                if sum(i.compress_size for i in zf.infolist()) > ZIP_PART_LIMIT:
-                    zf.close()
-                    zf = None
-            t = t_end
-    except Exception:
-        if zf is not None:
-            zf.close()
-            zf = None
-        for p in paths:
-            try:
-                os.remove(p)
-            except OSError:
-                pass
-        raise
-    finally:
-        if zf is not None:
-            zf.close()
-    return paths, n
+def _stamp(ts: float) -> str:
+    return time.strftime("%Y%m%d-%H%M", time.gmtime(ts))
 
 
-async def _send(base: str, captions: dict, since_ts: int, rows_since: int, until_ts: int) -> int:
-    """Окна (zip), ставки и докупки (CSV) с rows_since. Возвращает число окон + ставок + докупок."""
-    files: list[tuple[str, str]] = []
-    trades = addons = []
-    try:
-        zips, n_win = zip_windows(base, rows_since, until_ts)
-        for i, path in enumerate(zips):
-            cap = captions["windows"] + (f"\nЧасть {i + 1} из {len(zips)}." if len(zips) > 1 else "")
-            files.append((path, cap))
-        trades = storage.trades_export(rows_since)
-        if trades:
-            path = f"{base}_trades.csv"
-            _write_csv(path, storage.TRADE_COLUMNS, trades)
-            files.append((path, captions["trades"]))
-        addons = storage.addons_export(rows_since)
-        if addons:
-            path = f"{base}_addons.csv"
-            _write_csv(path, storage.ADDON_COLUMNS, addons)
-            files.append((path, captions.get("addons") or "➕ Докупки"))
-        for path, caption in files:
-            await telegram_notify.send_document(path, _fit_caption(caption))
-    finally:
-        for path, _cap in files:
+def build_files(since_ts: int = 0, now: float | None = None) -> list[tuple[str, str]]:
+    """[(путь, подпись)] — файлы за всё с since_ts."""
+    now = time.time() if now is None else now
+    base = os.path.join(settings.REPORTS_DIR, f"all_to_{_stamp(now)}")
+    files = []
+    trades = storage.trades_export(since_ts)
+    if trades:
+        files.append((_write(f"{base}_trades.csv", _csv_bytes(storage.TRADE_COLUMNS, trades)),
+                      f"📊 Ставки всех стратегий: {len(trades)} строк"))
+    first = storage.windows_first_ts()
+    if first is not None:
+        part, buf, zf, n = 1, None, None, 0
+        start_day = max(int(since_ts), first) // DAY * DAY
+
+        def open_part():
+            b = io.BytesIO()
+            return b, zipfile.ZipFile(b, "w", zipfile.ZIP_DEFLATED)
+
+        buf, zf = open_part()
+        for day in range(start_day, int(now) // DAY * DAY + DAY, DAY):
+            rows = storage.windows_export(day, day + DAY)
+            if not rows:
+                continue
+            zf.writestr(f"windows_{time.strftime('%Y%m%d', time.gmtime(day))}.csv",
+                        _csv_bytes(storage.WINDOW_COLUMNS, rows))
+            n += len(rows)
+            if buf.tell() > ZIP_PART_LIMIT:
+                zf.close()
+                files.append((_write(f"{base}_windows_{part}.zip", buf.getvalue()), f"🔁 Окна 5m, часть {part}"))
+                part += 1
+                buf, zf = open_part()
+        zf.close()
+        if n and len(buf.getvalue()) > 200:
+            name = f"{base}_windows.zip" if part == 1 else f"{base}_windows_{part}.zip"
+            files.append((_write(name, buf.getvalue()), f"🔁 Окна 5m (путь и стакан до открытия): {n}"))
+    w4 = storage.w4_export(since_ts)
+    if w4:
+        files.append((_write(f"{base}_windows4h.csv", _csv_bytes(storage.W4_COLUMNS, w4)), f"🕓 Окна 4h: {len(w4)}"))
+    la = storage.lock_attempts_export(since_ts)
+    if la:
+        files.append((_write(f"{base}_lock_attempts.csv", _csv_bytes(storage.LOCK_COLUMNS, la)),
+                      f"🔒 Попытки Замка: {len(la)}"))
+    return files
+
+
+async def send_all() -> int:
+    from src import telegram_ui
+    files = await asyncio.to_thread(build_files, 0)
+    for path, cap in files:
+        try:
+            await telegram_ui.send_document(path, cap[:CAPTION_LIMIT])
+        except Exception as exc:  # noqa: BLE001
+            log.warning("файл %s не ушёл: %s", path, exc)
+        finally:
             try:
                 os.remove(path)
             except OSError:
                 pass
-    return n_win + len(trades) + len(addons)
+    return len(files)
 
 
-def _get_last_report_ts() -> int:
-    raw = storage.get_setting(_LAST_REPORT_KEY)
-    try:
-        return int(float(raw)) if raw else int(time.time()) - int(settings.REPORT_INTERVAL_HOURS * 3600)
-    except ValueError:
-        return int(time.time()) - int(settings.REPORT_INTERVAL_HOURS * 3600)
-
-
-def _set_last_report_ts(ts: int) -> None:
-    storage.set_setting(_LAST_REPORT_KEY, ts)
-
-
-def _label(ts: float) -> str:
-    return time.strftime("%Y%m%d-%H%M", time.gmtime(ts))
-
-
-async def build_and_send_report() -> int:
-    since_ts = _get_last_report_ts()
-    now_ts = int(time.time())
-    from_label, to_label = _label(since_ts), _label(now_ts)
-    base = os.path.join(settings.REPORTS_DIR, f"{from_label}_to_{to_label}")
-    captions = {"windows": late_bot.report_caption(from_label, to_label, since_ts),
-                "trades": "\n".join(late_bot.strategy_lines()),
-                "addons": late_bot.addon_caption(f"➕ Докупки {from_label} → {to_label} (UTC), итоги за период:",
-                                                 since_ts)}
-    n = await _send(base, captions, since_ts, max(0, since_ts - OVERLAP_SEC), now_ts + 1)
-    _set_last_report_ts(now_ts)
-    return n
-
-
-async def send_all() -> int:
-    """Кнопка 📤: все окна и ставки из базы."""
-    now_ts = int(time.time())
-    to_label = _label(now_ts)
-    first = storage.windows_first_ts()
-    since = first if first is not None else now_ts
-    captions = {"windows": "🔁 Окна 5m — всё в базе (путь цены — за последние "
-                           f"{settings.REC_KEEP_DAYS} дн.)\n" + late_bot.report_caption(_label(since), to_label, since),
-                "trades": "\n".join(late_bot.strategy_lines()),
-                "addons": late_bot.addon_caption("➕ Докупки — всё в базе:", 0)}
-    return await _send(os.path.join(settings.REPORTS_DIR, f"all_to_{to_label}"), captions, since, since, now_ts + 1)
-
-
-async def report_loop() -> None:
-    """Фоновая задача: отчёт раз в REPORT_INTERVAL_HOURS (момент последнего — в базе)."""
-    interval = max(60.0, settings.REPORT_INTERVAL_HOURS * 3600)
-    while True:
-        wait = _get_last_report_ts() + interval - time.time()
-        if wait > 0:
-            await asyncio.sleep(min(wait, 300))
+def day_summary(day: int) -> str:
+    lines = [f"📅 Итог за {time.strftime('%d.%m', time.gmtime(day))} (UTC)"]
+    for p in S.ORDER:
+        t_day = S.trade_stats(day, False, p, until_ts=day + DAY)
+        r_day = S.trade_stats(day, True, p, until_ts=day + DAY)
+        if not t_day["bets"] and not r_day["bets"] and not S.on(p):
             continue
+        lines.append(S.stats_line(f"{S.META[p]['short']} тест", t_day))
+        if r_day["bets"] or S.live(p):
+            lines.append(S.stats_line(f"{S.META[p]['short']} реальные", r_day))
+        if p == "lock":
+            lines += ["  " + x for x in S.lock_lines(day, day + DAY)]
+    return "\n".join(lines)
+
+
+async def daily_loop() -> None:
+    """Раз в сутки в REPORT_HOUR_UTC — итог прошедших суток и файл ставок за них."""
+    from src import telegram_ui
+    while True:
+        await asyncio.sleep(60)
         try:
-            await build_and_send_report()
-        except Exception as exc:  # noqa: BLE001 — отчёт не должен ронять бота
-            log.warning("Отчёт не ушёл: %s", exc)
-            await asyncio.sleep(300)
+            now = time.time()
+            today = int(now // DAY) * DAY
+            if time.gmtime(now).tm_hour < int(settings.REPORT_HOUR_UTC):
+                continue
+            if int(runtime_state.get("last_report_day") or 0) >= today:
+                continue
+            runtime_state.set("last_report_day", today)
+            yday = today - DAY
+            await telegram_ui.notify(day_summary(yday))
+            rows = [r for r in storage.trades_export(yday) if r[1] < today]
+            if rows:
+                path = _write(os.path.join(settings.REPORTS_DIR, f"day_{time.strftime('%Y%m%d', time.gmtime(yday))}"
+                                                                  "_trades.csv"), _csv_bytes(storage.TRADE_COLUMNS, rows))
+                await telegram_ui.send_document(path, "📊 Ставки за сутки")
+                os.remove(path)
+        except Exception as exc:  # noqa: BLE001
+            log.warning("daily report: %s", exc)
