@@ -340,26 +340,47 @@ def _tf_start(slug: str) -> tuple[str | None, int | None]:
     return None, None
 
 
+TRADES_PATH = "/v2/trades"     # старый /trades с 10.12.2026 отвечает 410 Gone
+
+
 async def fetch_his(limit: int = 100) -> list[dict]:
+    """Его последние сделки: GET data-api /v2/trades?user=…&limit=… → {"data": [...], "pagination": {...}}."""
     async with httpx.AsyncClient(timeout=10, headers={"User-Agent": "Mozilla/5.0"}) as client:
-        r = await client.get(f"{DATA_API}/trades", params={"user": settings.FOLLOW_WALLET, "limit": limit})
+        r = await client.get(f"{DATA_API}{TRADES_PATH}", params={"user": settings.FOLLOW_WALLET, "limit": limit})
         r.raise_for_status()
         data = r.json()
     return data if isinstance(data, list) else (data.get("data") or [])
+
+
+def _ts(v) -> float | None:
+    """Время сделки из истории: секунды, миллисекунды или ISO-строка."""
+    if v is None:
+        return None
+    try:
+        x = float(v)
+        return x / 1000.0 if x > 1e12 else x
+    except (TypeError, ValueError):
+        pass
+    try:
+        from datetime import datetime
+        return datetime.fromisoformat(str(v).replace("Z", "+00:00")).timestamp()
+    except ValueError:
+        return None
 
 
 def ingest_his(trades: list[dict], now: float) -> int:
     """Его сделки из истории → follow_his; сопоставить с сигналами. Возвращает, сколько новых."""
     new = 0
     for t in trades:
+        ts = _ts(t.get("timestamp"))
         try:
-            ts = float(t.get("timestamp"))
-            ts = ts / 1000.0 if ts > 1e12 else ts
             price, size = float(t.get("price")), float(t.get("size"))
         except (TypeError, ValueError):
             continue
-        token = str(t.get("asset") or "")
-        tx = str(t.get("transactionHash") or "")
+        if ts is None:
+            continue
+        token = str(t.get("token_id") or t.get("asset") or "")              # v2: token_id, старый: asset
+        tx = str(t.get("transaction_hash") or t.get("transactionHash") or "")
         k = (tx, token, round(size, 4), round(price, 4), round(ts))
         if k in _seen_his:
             continue
@@ -367,7 +388,7 @@ def ingest_his(trades: list[dict], now: float) -> int:
         if len(_seen_his) > HIS_KEEP:
             _seen_his.clear()
             _seen_his.add(k)
-        slug = str(t.get("slug") or t.get("eventSlug") or "")
+        slug = str(t.get("slug") or t.get("event_slug") or t.get("eventSlug") or "")
         tf, start = _tf_start(slug)
         dur = {"5m": 300, "15m": 900, "4h": 14400}.get(tf or "", 0)
         fresh = ts >= api["started"] - 5
