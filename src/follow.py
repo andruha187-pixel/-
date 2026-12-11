@@ -17,12 +17,15 @@ follow_signals / follow_his и на экране 👣.
 Ставки 15m пишутся как стратегия follow15 (у окна 15m тот же старт, что у окна 5m, а ставка — одна на окно и
 стратегию); на экране и в итогах они вместе со ставками 5m.
 
-🛡 Защита (src/follow_guard.py): сигнал раньше чем за 55 с до конца (до начала 60-секундной средней) — 🪜 сначала 25%
-ставки, остаток через 8 с, если цена удержалась; 🛡 быстрый хедж по ценам бирж (по умолчанию — только в тест-ставках).
+🛡 Защита (src/follow_guard.py): сигнал раньше чем за 50 с до конца (до начала 60-секундной средней и первые 10 с
+после) — 🪜 сначала 25% ставки, остаток через 10 с, если цена удержалась; 🛡 быстрый хедж по ценам бирж (по умолчанию
+выключен). ⚡ Реальные ордера — готовые (предподписанные заранее, как у 🔒), соединение с биржей на участке сигналов
+держится тёплым (prep).
 """
 from __future__ import annotations
 import asyncio
 import logging
+import re
 import time
 from dataclasses import dataclass
 
@@ -65,6 +68,8 @@ def reset() -> None:
     _seen_his.clear()
     api.update(last_ok=0.0, error="", polls=0, started=time.time())
     follow_guard.reset()
+    _presigned.clear()
+    _warm_last["ts"] = 0.0
 
 
 def _rs(key: str):
@@ -319,41 +324,139 @@ def _bet(info: tuple, token: str, ask: float, t_left: float, now: float, leader:
     return tid
 
 
-async def _live(base: dict, token: str, cap: float, usdc: float, note: str, guard: dict | None = None) -> None:
-    """Реальная покупка 👣: FAK по ≤cap, до 2 попыток (стакан быстро пустеет). Купилось — ставку берёт под 🛡 защиту
-    (остаток при входе частями, хедж)."""
-    from src import polymarket_client
-    t0 = time.monotonic()
-    got, last = None, ""
-    for i in range(2):
+async def send_buy(token: str, cap: float, usdc: float, asset: str, tries: int = 2):
+    """Реальная покупка FAK по ≤cap на usdc: сначала готовым (предподписанным) ордером, если он есть в пуле, иначе
+    обычной отправкой; до tries попыток (стакан быстро пустеет). → (got из _parse_buy или None, причина, пути)."""
+    from src import polymarket_client, presign
+    got, last, paths = None, "", []
+    force_normal = False
+    i = 0
+    while i < tries:
+        meta = {"path": ""}
         try:
-            tick = book_stream.tick_size(token)
-            cap2 = polymarket_client.round_price_for_buy(cap, tick)
-            resp = await polymarket_client.place_buy_order(token, cap2, usdc, tick, order_type="FAK")
-            got = S._parse_buy(resp, polymarket_client.buy_amount(usdc, cap2) or usdc, cap2)
+            resp, sent = await S._lock_send(token, cap, usdc, meta, force_normal, use_presign=settings.FOLLOW_PRESIGN)
+            paths.append(meta["path"] or "?")
+            got = S._parse_buy(resp, sent, cap)
             if got:
                 break
             last = f"не исполнился по ≤{cap:.2f}"
         except Exception as exc:  # noqa: BLE001
+            paths.append(meta["path"] or "?")
+            text = f"{exc}".lower()
             if polymarket_client.is_no_fill_error(exc):
                 last = f"не исполнился по ≤{cap:.2f}"
+            elif meta["path"] == "presigned" and not force_normal:
+                # готовый ордер не приняли: «allowance» — обычная отправка сама выдаст разрешение; иначе предподпись
+                # выключаем (как у 🔒). Повтор — сразу и обычной отправкой, попытка не считается.
+                if "allowance" not in text and not any(m in text for m in S._MONEY_MARKERS):
+                    presign.disable(f"ошибка отправки готового ордера: {exc}")
+                force_normal = True
+                continue
             else:
                 last = f"ошибка: {exc}"[:200]
-                if polymarket_client.is_fatal_error(exc):
-                    await S._notify_error("follow", base["asset"], exc)
+                if polymarket_client.is_fatal_error(exc) or any(m in text for m in S._MONEY_MARKERS):
+                    await S._notify_error("follow", asset, exc)
                     break
-        await asyncio.sleep(0.2)
+        i += 1
+        if i < tries:
+            await asyncio.sleep(0.2)
+    return got, last, paths
+
+
+# ------------------------------------------------- ⚡ скорость 👣 ----
+
+_presigned: set = set()
+_warm_last = {"ts": 0.0}
+
+
+def _current_windows(now: float) -> list:
+    """(tf, окно) текущих окон 👣 по всем её монетам."""
+    out = []
+    use = tfs()
+    for asset in S.coins("follow"):
+        if "5m" in use:
+            w = windows.current(asset, now)
+            if w is not None:
+                out.append(("5m", w))
+        if "15m" in use:
+            w = _w15.get(asset)
+            if w is not None and w.start <= now < w.end:
+                out.append(("15m", w))
+    return out
+
+
+def prep(now: float | None = None) -> None:
+    """За FOLLOW_PRESIGN_LEAD_SEC до участка сигналов 👣 — подписать ордера по обоим токенам окна на все суммы, которые
+    могут понадобиться (вся ставка, первая часть 🪜, остаток 🪜); на участке — держать соединение с биржей тёплым
+    (лёгкий подписанный запрос раз в FOLLOW_WARM_EVERY_SEC с: само соединение живёт 30 с без запросов)."""
+    from src import presign
+    now = time.time() if now is None else now
+    if not S.live("follow"):
+        return
+    hi, lo = float(runtime_state.get("follow_from")), float(runtime_state.get("follow_to"))
+    near = [(tf, w) for tf, w in _current_windows(now)
+            if lo - 1e-9 <= w.end - now <= hi + settings.FOLLOW_PRESIGN_LEAD_SEC + 1e-9]
+    if not near or S.live_blocked(now) is not None:         # дневной стоп считается по базе — только у участка
+        return
+    in_zone = None
+    for tf, w in near:
+        in_zone = in_zone or w.up
+        key = (tf, w.asset, w.start)
+        if key in _presigned or not settings.FOLLOW_PRESIGN or not presign.status["enabled"]:
+            continue
+        _presigned.add(key)
+        if len(_presigned) > 5000:
+            _presigned.clear()
+            _presigned.add(key)
+        cap = round(S.price_range("follow")[1], 2)
+        usdc = S.order_usdc("follow", cap)
+        first, rest = follow_guard.plan(usdc, cap, hi)          # суммы 🪜 — как для сигнала в зоне деления
+        wants = sorted({round(usdc, 2)} | ({round(first, 2), round(rest, 2)} if rest > 0 else set()))
+        S._spawn(_presign_job([w.up, w.down], cap, wants, w.end))
+    every = settings.FOLLOW_WARM_EVERY_SEC
+    if in_zone and every > 0 and now - _warm_last["ts"] >= every:
+        _warm_last["ts"] = now
+        S._spawn(S._warm(in_zone))
+
+
+async def _presign_job(tokens: list, cap: float, wants: list, end_ts: int) -> None:
+    from src import presign
+    for want in wants:
+        await presign.prepare(tokens, cap, want, 1, end_ts)
+
+
+async def prep_loop() -> None:
+    from src import presign
+    last_trim = 0.0
+    while True:
+        try:
+            prep()
+            now = time.time()
+            if now - last_trim >= 60:                  # готовые ордера закончившихся окон — выбросить (если 🔒 выключен,
+                last_trim = now                         # его цикл этого не сделает)
+                presign.trim(now)
+        except Exception as exc:  # noqa: BLE001
+            log.debug("follow prep: %s", exc)
+        await asyncio.sleep(1.0)
+
+
+async def _live(base: dict, token: str, cap: float, usdc: float, note: str, guard: dict | None = None) -> None:
+    """Реальная покупка 👣: FAK по ≤cap, до 2 попыток (стакан быстро пустеет). Купилось — ставку берёт под 🛡 защиту
+    (остаток при входе частями, хедж)."""
+    t0 = time.monotonic()
+    got, last, paths = await send_buy(token, cap, usdc, base["asset"])
     lat = (time.monotonic() - t0) * 1000
+    how = "готовый ордер" if paths and paths[-1] == "presigned" else "обычная отправка"
     if not got:
         storage.trade_log(**base, price=None, size_usdc=0.0, shares=0.0, fee_usdc=0.0, dry_run=0, status="SKIP_NOFILL",
-                          note=(f"{last}; {lat:.0f} мс; " + note)[:300])
+                          note=(f"{last}; {lat:.0f} мс ({' → '.join(paths) or '—'}); " + note)[:300])
         return
     spent, shares, oid, status = got
     price = round(spent / shares, 4) if shares else cap
     fee = S.fee_for(base["asset"], base["tf"], spent, price)
     tid = storage.trade_log(**base, price=price, size_usdc=round(spent, 2), shares=round(shares, 4),
                             fee_usdc=fee, dry_run=0, status=status or "matched",
-                            order_id=oid, note=(f"{lat:.0f} мс; " + note)[:300])
+                            order_id=oid, note=(f"{lat:.0f} мс, {how}; " + note)[:300])
     if tid and guard:
         follow_guard.track(dry=False, row_id=tid, strategy=base["strategy"], asset=base["asset"], tf=base["tf"],
                            start=base["start_ts"], end=base["end_ts"], side=base["side"], token=token,
@@ -482,7 +585,7 @@ async def loop15() -> None:
 
 async def run_forever() -> None:
     book_stream.add_trade_listener(on_trade)
-    await asyncio.gather(api_loop(), loop15(), follow_guard.run_forever())
+    await asyncio.gather(api_loop(), loop15(), follow_guard.run_forever(), prep_loop())
 
 
 # ------------------------------------------------------------ сводка ----
@@ -530,5 +633,29 @@ def lines(since_ts: float = 0, until_ts: float | None = None) -> list[str]:
     elif not api["last_ok"] and until_ts is None:
         out.append("История его сделок: ещё не загружалась (раз в "
                    f"{settings.FOLLOW_POLL_SEC} с)")
+    speed = speed_line(since_ts, until_ts)
+    if speed:
+        out.append(speed)
     out += follow_guard.lines(since_ts, until_ts)
     return out
+
+
+_LAT_RE = re.compile(r"^(\d+) мс(, (готовый ордер|обычная отправка))?;")
+
+
+def speed_line(since_ts: float = 0, until_ts: float | None = None) -> str:
+    """⚡ Скорость реальных ордеров 👣 за период: медиана от сигнала до ответа биржи, сколько дольше секунды и сколько
+    ушло готовыми (предподписанными) ордерами."""
+    lat, pre = [], 0
+    for t in storage.trades_since(int(since_ts), "follow"):
+        if t["dry_run"] or (until_ts is not None and t["ts"] >= until_ts) or not S._is_buy(t):
+            continue
+        m = _LAT_RE.match(t["note"] or "")
+        if m:
+            lat.append(int(m.group(1)))
+            pre += m.group(3) == "готовый ордер"
+    if not lat:
+        return ""
+    slow = sum(1 for x in lat if x > 1000)
+    return (f"⚡ Реальные ордера: медиана {_median(lat):.0f} мс от сигнала до ответа биржи, дольше секунды — {slow} из "
+            f"{len(lat)}; готовыми ордерами — {pre}")

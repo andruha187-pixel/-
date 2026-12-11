@@ -831,11 +831,14 @@ async def _lock_dry_check(att_id: int, token: str, t0: float | None = None) -> N
             log.debug("lock check: %s", exc)
 
 
-async def _lock_send(token: str, cap: float, want: float, meta: dict, force_normal: bool = False):
+async def _lock_send(token: str, cap: float, want: float, meta: dict, force_normal: bool = False,
+                     use_presign: bool | None = None):
     """Один реальный ордер FAK: готовый предподписанный, если есть, иначе обычный. → (ответ, отправлено $).
-    meta["path"] — каким путём ушёл (presigned / normal) — заполняется до отправки, видно и при ошибке."""
+    meta["path"] — каким путём ушёл (presigned / normal) — заполняется до отправки, видно и при ошибке.
+    use_presign — брать ли готовые ордера (по умолчанию LOCK_PRESIGN; 👣 передаёт FOLLOW_PRESIGN)."""
     from src import polymarket_client
-    use = settings.LOCK_PRESIGN and presign.status["enabled"] and not force_normal
+    allowed = settings.LOCK_PRESIGN if use_presign is None else use_presign
+    use = allowed and presign.status["enabled"] and not force_normal
     signed = presign.take(token, cap, want) if use else None
     if signed is not None:
         meta["path"] = "presigned"

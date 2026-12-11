@@ -1,5 +1,8 @@
 """
-Пул предподписанных ордеров 🔒 Замка.
+Пул предподписанных ордеров 🔒 Замка и 👣 Следа.
+
+👣: за FOLLOW_PRESIGN_LEAD_SEC до участка сигналов — по каждому токену текущих окон BTC (5m и 15m) по одному ордеру на
+каждую нужную сумму: вся ставка, первая часть 🪜 и остаток 🪜 (потолок follow_pmax).
 
 За LOCK_PRESIGN_LEAD_SEC секунд до участка входа (по умолчанию 10) бот подписывает по каждому токену текущего окна (UP и DOWN) столько
 ордеров, сколько попыток на окно (lock_tries): FAK BUY на сумму ставки с потолком lock_pmax. В момент сигнала готовый
@@ -57,7 +60,9 @@ def disable(reason: str) -> None:
 
 
 async def prepare(tokens: list[str], cap: float, want: float, n: int, end_ts: int) -> int:
-    """Дописать пул до n ордеров на каждый токен (тот же потолок и сумма). Возвращает, сколько подписали сейчас."""
+    """Дописать пул до n ордеров на каждый токен (тот же потолок и сумма). Ордера на другие суммы/потолки по тому же
+    токену остаются (🔒 и 👣 торгуют одними токенами BTC 5m: $5 по ≤0.98 и $20/$60/$80 по ≤0.99). Возвращает, сколько
+    подписали сейчас."""
     from src import polymarket_client
     made = 0
     for token in tokens:
@@ -65,13 +70,13 @@ async def prepare(tokens: list[str], cap: float, want: float, n: int, end_ts: in
             continue
         _busy.add(token)
         try:
-            lst = [s for s in _pool.get(token, []) if _match(s, cap, want)]
-            _pool[token] = lst
-            while len(lst) < n:
+            have = sum(1 for s in _pool.get(token, []) if _match(s, cap, want))
+            while have < n:
                 t0 = time.perf_counter()
                 order, amount = await polymarket_client.presign_buy(token, cap, want)
                 status["sign_ms"] = (status["sign_ms"] + [(time.perf_counter() - t0) * 1000])[-SIGN_MS_KEEP:]
-                lst.append(Signed(order, token, cap, want, amount, int(end_ts), time.time()))
+                _pool.setdefault(token, []).append(Signed(order, token, cap, want, amount, int(end_ts), time.time()))
+                have += 1
                 made += 1
                 status["signed"] += 1
             status.update(ok=True, error="")
