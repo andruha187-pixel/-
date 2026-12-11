@@ -138,19 +138,24 @@ class Settings:
     # 🪜 Частями: сигнал за ≥FOLLOW_SPLIT_FROM_SEC с до конца — сразу FOLLOW_SPLIT_FIRST_PCT % ставки, остаток через
     # FOLLOW_SPLIT_WAIT_SEC с, если цена ещё в коридоре 👣 и лидер по формуле тот же
     FOLLOW_SPLIT: bool = _get_bool("FOLLOW_SPLIT", True)
-    FOLLOW_SPLIT_FROM_SEC: int = _get_int("FOLLOW_SPLIT_FROM_SEC", 55)
+    FOLLOW_SPLIT_FROM_SEC: int = _get_int("FOLLOW_SPLIT_FROM_SEC", 50)   # v2.8: было 55 — проигрыш 11.12 пришёл за 54.99 с
     FOLLOW_SPLIT_FIRST_PCT: float = _get_float("FOLLOW_SPLIT_FIRST_PCT", 25.0)
-    FOLLOW_SPLIT_WAIT_SEC: float = _get_float("FOLLOW_SPLIT_WAIT_SEC", 8.0)
+    FOLLOW_SPLIT_WAIT_SEC: float = _get_float("FOLLOW_SPLIT_WAIT_SEC", 10.0)  # развороты — через 2–7 с, 6 с уже мало
     # 🛡 Хедж: запас прогноза итоговой средней по быстрым ценам бирж < FOLLOW_HEDGE_Z σ оставшегося разброса, а другая
     # сторона ещё ≤ FOLLOW_HEDGE_MAX_PRICE — купить её на столько же акций (проигрыш → ~0, ложная тревога ≤5¢ на акцию).
-    # На архиве польза есть, но держится на 1–2 спасённых проигрышах — поэтому по умолчанию только в тест-ставках
-    # (test): копим статистику; on — и в реальных, off — нет
-    FOLLOW_HEDGE: str = os.getenv("FOLLOW_HEDGE", "test")
+    # v2.8: по умолчанию выключен (off): прогон кода по 171 сигналу — с хеджем итог хуже при любых настройках; test —
+    # только в тест-ставках, on — и в реальных
+    FOLLOW_HEDGE: str = os.getenv("FOLLOW_HEDGE", "off")
     FOLLOW_HEDGE_Z: float = _get_float("FOLLOW_HEDGE_Z", 1.25)
     FOLLOW_HEDGE_MAX_PRICE: float = _get_float("FOLLOW_HEDGE_MAX_PRICE", 0.05)
     FOLLOW_HEDGE_TO_SEC: float = _get_float("FOLLOW_HEDGE_TO_SEC", 3.0)      # в последние секунды не хеджируем
     FOLLOW_BASIS_SEC: float = _get_float("FOLLOW_BASIS_SEC", 15.0)          # разрыв биржа − Chainlink: среднее за
     FOLLOW_WATCH_MS: int = _get_int("FOLLOW_WATCH_MS", 200)                 # как часто смотреть открытые ставки 👣
+    # ⚡ Скорость 👣 (v2.8): реальные ордера шли 485 мс в медиане, 11% — дольше секунды, и чем дольше, тем дороже покупка
+    # (до +0.9¢ на акцию). Готовые (предподписанные) ордера, как у 🔒 (~280 мс), и «тёплое» соединение с биржей.
+    FOLLOW_PRESIGN: bool = _get_bool("FOLLOW_PRESIGN", True)
+    FOLLOW_PRESIGN_LEAD_SEC: int = _get_int("FOLLOW_PRESIGN_LEAD_SEC", 10)   # подписать за столько с до участка сигналов
+    FOLLOW_WARM_EVERY_SEC: int = _get_int("FOLLOW_WARM_EVERY_SEC", 20)      # на участке — лёгкий запрос раз в N с (0 — нет)
 
     # --- 🔁 Запись (архив для разбора): путь 5m всех монет, стакан следующего окна до открытия, путь 4h ---
     REC_FROM_SEC: int = _get_int("REC_FROM_SEC", 270)
