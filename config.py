@@ -134,6 +134,23 @@ class Settings:
     FOLLOW_WALLET: str = os.getenv("FOLLOW_WALLET", "0xb41f5e590f7b80e1a1bb034016fe88a2e7c527fa")
     FOLLOW_POLL_SEC: int = _get_int("FOLLOW_POLL_SEC", 10)      # история его сделок (data-api) — раз в
     FOLLOW_CONFIRM_WAIT_SEC: int = _get_int("FOLLOW_CONFIRM_WAIT_SEC", 600)  # не нашлось в истории за — «не он»
+    # 🛡 Защита 👣 (разбор 11.12: оба проигрыша — входы за ~60 с, до начала 60-секундной средней; стоп «на половине» хуже)
+    # 🪜 Частями: сигнал за ≥FOLLOW_SPLIT_FROM_SEC с до конца — сразу FOLLOW_SPLIT_FIRST_PCT % ставки, остаток через
+    # FOLLOW_SPLIT_WAIT_SEC с, если цена ещё в коридоре 👣 и лидер по формуле тот же
+    FOLLOW_SPLIT: bool = _get_bool("FOLLOW_SPLIT", True)
+    FOLLOW_SPLIT_FROM_SEC: int = _get_int("FOLLOW_SPLIT_FROM_SEC", 55)
+    FOLLOW_SPLIT_FIRST_PCT: float = _get_float("FOLLOW_SPLIT_FIRST_PCT", 25.0)
+    FOLLOW_SPLIT_WAIT_SEC: float = _get_float("FOLLOW_SPLIT_WAIT_SEC", 8.0)
+    # 🛡 Хедж: запас прогноза итоговой средней по быстрым ценам бирж < FOLLOW_HEDGE_Z σ оставшегося разброса, а другая
+    # сторона ещё ≤ FOLLOW_HEDGE_MAX_PRICE — купить её на столько же акций (проигрыш → ~0, ложная тревога ≤5¢ на акцию).
+    # На архиве польза есть, но держится на 1–2 спасённых проигрышах — поэтому по умолчанию только в тест-ставках
+    # (test): копим статистику; on — и в реальных, off — нет
+    FOLLOW_HEDGE: str = os.getenv("FOLLOW_HEDGE", "test")
+    FOLLOW_HEDGE_Z: float = _get_float("FOLLOW_HEDGE_Z", 1.25)
+    FOLLOW_HEDGE_MAX_PRICE: float = _get_float("FOLLOW_HEDGE_MAX_PRICE", 0.05)
+    FOLLOW_HEDGE_TO_SEC: float = _get_float("FOLLOW_HEDGE_TO_SEC", 3.0)      # в последние секунды не хеджируем
+    FOLLOW_BASIS_SEC: float = _get_float("FOLLOW_BASIS_SEC", 15.0)          # разрыв биржа − Chainlink: среднее за
+    FOLLOW_WATCH_MS: int = _get_int("FOLLOW_WATCH_MS", 200)                 # как часто смотреть открытые ставки 👣
 
     # --- 🔁 Запись (архив для разбора): путь 5m всех монет, стакан следующего окна до открытия, путь 4h ---
     REC_FROM_SEC: int = _get_int("REC_FROM_SEC", 270)
