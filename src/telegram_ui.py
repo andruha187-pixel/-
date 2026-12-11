@@ -50,7 +50,10 @@ BACKTEST = {
     "follow": "Его 536 сделок 02–09.12 выиграли все. Если купить ту же сторону после его первого входа в рынке: через "
               "1 с — можно в 46% рынков (~22 в день), средняя цена 0.970, +3.5% на ставку; через 3 с — 30%, +2.8%; "
               "через 5 с — 20%, +3.4%. Держится, пока он не ошибается (при 0.97 один проигрыш съедает ~33 выигрыша). "
-              "Сколько сделок его почерка делает не он — покажет проверка по его истории.",
+              "Сколько сделок его почерка делает не он — покажет проверка по его истории.\n"
+              "Разбор 11.12: оба проигрыша (−$80) — входы за ~60 с, до начала 60-секундной средней; биржи "
+              "развернулись через 3–7 с. Стоп «на половине» на этих данных хуже, чем без него. 🪜 Частями (ставок "
+              "столько же): реальные 10–11.12 было бы +$85 вместо +$1.6, минусы −$40 вместо −$159.",
 }
 
 
@@ -146,8 +149,9 @@ PARAMS = {
     "f4": (("tiers", "📶 Ступени"), ("price", "💲 Цена"), ("minleft", "⏱ Не позже")),
     "lock": (("win", "⏱ Окно"), ("price", "💲 Цена"), ("gap", "📏 Зазор"), ("tries", "🔁 Попытки")),
     "follow": (("win", "⏱ Окно"), ("price", "💲 Цена"), ("sizes", "📦 Размеры"), ("lead", "🧭 Лидер"),
-               ("tf", "🕐 Рынки")),
+               ("tf", "🕐 Рынки"), ("split", "🪜 Частями"), ("hedge", "🛡 Хедж")),
 }
+PARAMS_PER_ROW = 4
 PROMPTS = {
     ("imp", "win"): "✏️ Участок входа ⚡ — секунд до конца окна 5m: «3:40-1:00» или «220-60».",
     ("imp", "price"): "✏️ Цена ведущей стороны ⚡: «0.55-0.72». На архиве выше 0.72 рынок оценивает ход честно.",
@@ -171,6 +175,13 @@ PROMPTS = {
                          "сменит сумму (по умолчанию); или свой список через запятую «50,75,80,120» — N акций или на $N.",
     ("follow", "lead"): "✏️ Только если его сторона = лидер по формуле Polymarket: «да» или «нет».",
     ("follow", "tf"): "✏️ Рынки: «5m,15m», «5m» или «15m».",
+    ("follow", "split"): "✏️ 🪜 Вход частями, если сигнал пришёл раньше, чем за N с до конца (до начала 60-секундной "
+                         "средней): «25% 8» — сразу 25% ставки, остаток через 8 с, если цена ещё в коридоре и лидер тот "
+                         "же; «55 25% 8» — и порог N=55 с; «нет» — сразу всей суммой.",
+    ("follow", "hedge"): "✏️ 🛡 Быстрый хедж: если по быстрым ценам бирж запас прогноза итоговой средней до цены старта "
+                         "меньше Zσ, а другая сторона стоит ≤ цены — купить её на столько же акций. «тест» — только в "
+                         "тест-ставках (копим статистику), «да» — и в реальных, «нет» — без хеджа; можно с числами: "
+                         "«да 1.25 0.05» (Z и цена).",
     ("all", "usd"): "✏️ Ставка в $ — например «5» (от 1 до 1000). Реальная — не меньше 5 акций.",
     ("all", "pct"): "✏️ Ставка в % банка — например «2» (от 0.1 до 100). Банк — баланс кошелька, а если не "
                     "читается — заданный в ⚙️ Общих; неизвестен — фиксированная $.",
@@ -194,6 +205,11 @@ def _current(p: str, kind: str) -> str:
         ("follow", "win"): f"{g('follow_from')}–{g('follow_to')} с",
         ("follow", "price"): f"{g('follow_pmin'):.2f}–{g('follow_pmax'):.2f}", ("follow", "sizes"): _follow_sizes(),
         ("follow", "lead"): "да" if g("follow_lead") else "нет", ("follow", "tf"): str(g("follow_tf")),
+        ("follow", "split"): (f"сигнал за ≥{g('follow_split_from')} с — сразу {g('follow_split_first'):g}%, остаток "
+                              f"через {g('follow_split_wait'):g} с") if g("follow_split") else "нет (сразу всей суммой)",
+        ("follow", "hedge"): ({"on": "тест и реальные", "test": "только тест"}.get(g("follow_hedge"), "")
+                              + f": запас < {g('follow_hedge_z'):g}σ и другая сторона ≤{g('follow_hedge_max'):.2f}"
+                              if g("follow_hedge") in ("on", "test") else "нет"),
         ("g", "stop"): f"−${g('stop'):g}" if g("stop") else "без стопа",
         ("g", "bank"): f"${g('bank_manual'):g}" if g("bank_manual") else "не задан",
     }.get((p, kind), S.stake_text(p) if kind in ("usd", "pct") and p in S.META else "")
@@ -244,9 +260,10 @@ def strat_markup(p: str) -> InlineKeyboardMarkup:
         tuple(Btn(_mark(mode == "usd" and _same(usd, v)) + f"${v:g}", callback_data=f"u:{p}:{v:g}")
               for v in STAKE_PRESETS[p]) + (Btn("✏️ $", callback_data=f"in:{p}:usd"),),
         (Btn(_mark(mode == "pct") + f"✏️ % банка ({runtime_state.get(f'{p}_pct'):g}%)", callback_data=f"in:{p}:pct"),),
-        tuple(Btn(label, callback_data=f"in:{p}:{kind}") for kind, label in PARAMS[p]),
-        (Btn("🔄 Обновить", callback_data=f"s:{p}"), BACK),
     ]
+    params = [Btn(label, callback_data=f"in:{p}:{kind}") for kind, label in PARAMS[p]]
+    rows += [tuple(params[i:i + PARAMS_PER_ROW]) for i in range(0, len(params), PARAMS_PER_ROW)]
+    rows.append((Btn("🔄 Обновить", callback_data=f"s:{p}"), BACK))
     return _menu(*rows)
 
 
@@ -378,6 +395,46 @@ def apply_input(p: str, kind: str, text: str) -> str:
             raise ValueError("«5m,15m», «5m» или «15m»")
         rs.set("follow_tf", ",".join(sorted(set(got), key=("5m", "15m").index)))
         return f"✅ 👣 рынки: {rs.get('follow_tf')}."
+    if p == "follow" and kind == "split":
+        low = text.strip().lower()
+        if any(low.startswith(w) for w in _OFF):
+            rs.set("follow_split", False)
+            return "✅ 🪜 Без деления: ставка сразу всей суммой."
+        vals = _numbers(low)
+        if len(vals) == 3:
+            frm, first, wait = vals
+        elif len(vals) == 2:
+            frm, (first, wait) = rs.get("follow_split_from"), vals
+        else:
+            raise ValueError("например «25% 8» (доля сразу и через сколько секунд остаток) или «55 25% 8»")
+        first = first * 100 if first <= 1 else first
+        if not 0 <= frm <= 300 or not 5 <= first <= 95 or not 1 <= wait <= 30:
+            raise ValueError("порог 0–300 с, доля 5–95%, ожидание 1–30 с")
+        rs.set("follow_split_from", frm)
+        rs.set("follow_split_first", first)
+        rs.set("follow_split_wait", wait)
+        rs.set("follow_split", True)
+        return f"✅ 🪜 {_current('follow', 'split')}."
+    if p == "follow" and kind == "hedge":
+        low = text.strip().lower()
+        word = (re.findall(r"[a-zа-яё]+", low) or [""])[0]
+        if word in rs.HEDGE_MODES["off"] or any(low.startswith(w) for w in _OFF):
+            rs.set("follow_hedge", "off")
+            return "✅ 🛡 Хедж выключен."
+        if word not in rs.HEDGE_MODES["on"] + rs.HEDGE_MODES["test"]:
+            raise ValueError("«тест», «да» или «нет» (можно с числами: «да 1.25 0.05»)")
+        vals = _numbers(low)
+        if vals:
+            if len(vals) != 2:
+                raise ValueError("числа — порог запаса в σ и цена другой стороны, например «тест 1.25 0.05»")
+            z, q = vals
+            q = q / 100 if q >= 1 else q
+            if not 0.1 <= z <= 3 or not 0.01 <= q <= 0.5:
+                raise ValueError("запас 0.1–3 σ, цена другой стороны 0.01–0.50")
+            rs.set("follow_hedge_z", z)
+            rs.set("follow_hedge_max", q)
+        rs.set("follow_hedge", word)
+        return f"✅ 🛡 Хедж — {_current('follow', 'hedge')}."
     if p == "lock" and kind == "gap":
         rs.set("lock_gap", parse_number(text.replace("%", ""), 0, 1))
         return "✅ Зазор 🔒: " + (f"≥{rs.get('lock_gap'):g}%." if rs.get("lock_gap") else "без условия.")

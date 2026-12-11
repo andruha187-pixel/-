@@ -16,6 +16,9 @@ follow_signals / follow_his и на экране 👣.
 
 Ставки 15m пишутся как стратегия follow15 (у окна 15m тот же старт, что у окна 5m, а ставка — одна на окно и
 стратегию); на экране и в итогах они вместе со ставками 5m.
+
+🛡 Защита (src/follow_guard.py): сигнал раньше чем за 55 с до конца (до начала 60-секундной средней) — 🪜 сначала 25%
+ставки, остаток через 8 с, если цена удержалась; 🛡 быстрый хедж по ценам бирж (по умолчанию — только в тест-ставках).
 """
 from __future__ import annotations
 import asyncio
@@ -26,7 +29,7 @@ from dataclasses import dataclass
 import httpx
 
 from config import settings
-from src import book_stream, market_discovery, runtime_state, storage, windows
+from src import book_stream, follow_guard, market_discovery, runtime_state, storage, windows
 from src import strategies as S
 
 log = logging.getLogger("follow")
@@ -61,6 +64,7 @@ def reset() -> None:
     _done.clear()
     _seen_his.clear()
     api.update(last_ok=0.0, error="", polls=0, started=time.time())
+    follow_guard.reset()
 
 
 def _rs(key: str):
@@ -166,19 +170,35 @@ def strat_of(tf: str) -> str:
     return "follow15" if tf == "15m" else "follow"
 
 
-def token_info(token: str, now: float) -> tuple | None:
-    """(монета, tf, старт, конец, сторона, слаг) для токена текущего окна 5m/15m монет 👣; чужой токен — None."""
+def _window_of(token: str, now: float):
+    """(tf, окно) текущего окна 5m/15m монет 👣, где есть этот токен; иначе (None, None)."""
     use = tfs()
     for asset in S.coins("follow"):
         if "5m" in use:
             w = windows.current(asset, now)
             if w is not None and token in (w.up, w.down):
-                return asset, "5m", w.start, w.end, "UP" if token == w.up else "DOWN", w.slug
+                return "5m", w
         if "15m" in use:
             w = _w15.get(asset)
             if w is not None and token in (w.up, w.down) and w.start <= now <= w.end + 5:
-                return asset, "15m", w.start, w.end, "UP" if token == w.up else "DOWN", w.slug
-    return None
+                return "15m", w
+    return None, None
+
+
+def token_info(token: str, now: float) -> tuple | None:
+    """(монета, tf, старт, конец, сторона, слаг) для токена текущего окна 5m/15m монет 👣; чужой токен — None."""
+    tf, w = _window_of(token, now)
+    if w is None:
+        return None
+    return w.asset, tf, w.start, w.end, "UP" if token == w.up else "DOWN", w.slug
+
+
+def opposite(token: str, now: float) -> str | None:
+    """Токен другой стороны того же окна (для 🛡 хеджа)."""
+    _tf, w = _window_of(token, now)
+    if w is None:
+        return None
+    return w.down if token == w.up else w.up
 
 
 # --------------------------------------------------------- окна 15m ----
@@ -275,23 +295,33 @@ def _bet(info: tuple, token: str, ask: float, t_left: float, now: float, leader:
     p = strat_of(tf)
     cap = round(S.price_range("follow")[1], 2)
     usdc = S.order_usdc("follow", cap)
+    first, rest = follow_guard.plan(usdc, cap, t_left)       # 🪜 сигнал до начала средней — сначала часть ставки
     note = (f"сделка его почерка: {his_size:g} акций по {his_price:.3f} за {t_left:.1f} с до конца; лидер по формуле "
-            f"{leader or '?'}")
+            f"{leader or '?'}" + (f"; 🪜 сразу ${first:.2f}, остаток ${rest:.2f} — через "
+                                  f"{runtime_state.get('follow_split_wait'):g} с" if rest > 0 else ""))
     base = dict(ts=int(now), strategy=p, asset=asset, tf=tf, start_ts=start, end_ts=end, slug=slug, side=side,
                 token_id=token, t_left=round(t_left, 2), price_now=st["price_now"] if st else None,
                 strike=round(st["k"], 8) if st else None, dist_pct=round(st["gap_pct"], 5) if st else None,
-                dist_atr=None, mom_pct=None, ask=ask)
+                dist_atr=None, mom_pct=None, ask=ask, plan_rest=rest if rest > 0 else None)
+    guard = dict(opp=opposite(token, now), k=st["k"] if st else None, rest=rest)
     if S.live("follow") and not storage.trade_exists(p, asset, start, dry_run=False) and S.live_blocked(now) is None:
-        S._spawn(_live(base, token, cap, usdc, note))
-    price, spent = S.dry_fill(token, cap, usdc)
+        S._spawn(_live(base, token, cap, first, note, guard))
+    price, spent = S.dry_fill(token, cap, first)
     if price is None or spent < S.MIN_TRADE_USDC:
         return None
-    return storage.trade_log(**base, price=price, size_usdc=spent, shares=round(spent / price, 4),
-                             fee_usdc=S.fee_for(asset, tf, spent, price), dry_run=1, status="DRY", note=note[:300])
+    fee = S.fee_for(asset, tf, spent, price)
+    tid = storage.trade_log(**base, price=price, size_usdc=spent, shares=round(spent / price, 4),
+                            fee_usdc=fee, dry_run=1, status="DRY", note=note[:300])
+    if tid:
+        follow_guard.track(dry=True, row_id=tid, strategy=p, asset=asset, tf=tf, start=start, end=end, side=side,
+                           token=token, opp=guard["opp"], k=guard["k"], shares=spent / price, spent=spent, fee=fee,
+                           rest=rest, now=now)
+    return tid
 
 
-async def _live(base: dict, token: str, cap: float, usdc: float, note: str) -> None:
-    """Реальная покупка 👣: FAK по ≤cap, до 2 попыток (стакан быстро пустеет)."""
+async def _live(base: dict, token: str, cap: float, usdc: float, note: str, guard: dict | None = None) -> None:
+    """Реальная покупка 👣: FAK по ≤cap, до 2 попыток (стакан быстро пустеет). Купилось — ставку берёт под 🛡 защиту
+    (остаток при входе частями, хедж)."""
     from src import polymarket_client
     t0 = time.monotonic()
     got, last = None, ""
@@ -320,12 +350,21 @@ async def _live(base: dict, token: str, cap: float, usdc: float, note: str) -> N
         return
     spent, shares, oid, status = got
     price = round(spent / shares, 4) if shares else cap
-    storage.trade_log(**base, price=price, size_usdc=round(spent, 2), shares=round(shares, 4),
-                      fee_usdc=S.fee_for(base["asset"], base["tf"], spent, price), dry_run=0, status=status or "matched",
-                      order_id=oid, note=(f"{lat:.0f} мс; " + note)[:300])
+    fee = S.fee_for(base["asset"], base["tf"], spent, price)
+    tid = storage.trade_log(**base, price=price, size_usdc=round(spent, 2), shares=round(shares, 4),
+                            fee_usdc=fee, dry_run=0, status=status or "matched",
+                            order_id=oid, note=(f"{lat:.0f} мс; " + note)[:300])
+    if tid and guard:
+        follow_guard.track(dry=False, row_id=tid, strategy=base["strategy"], asset=base["asset"], tf=base["tf"],
+                           start=base["start_ts"], end=base["end_ts"], side=base["side"], token=token,
+                           opp=guard.get("opp"), k=guard.get("k"), shares=shares, spent=spent, fee=fee,
+                           rest=guard.get("rest") or 0.0, now=time.time())
     S._spawn(S.refresh_bank(force=True))
+    rest = (guard or {}).get("rest") or 0.0
     await S.notify(f"✅ 👣 След {base['asset'].upper()} {base['tf']}: {base['side']} ${spent:.2f} по {price:.3f} "
-                   f"за {base['t_left']:.0f} с до конца ({lat:.0f} мс)")
+                   f"за {base['t_left']:.0f} с до конца ({lat:.0f} мс)"
+                   + (f"; 🪜 остаток ${rest:.2f} — через {runtime_state.get('follow_split_wait'):g} с, если цена "
+                      f"удержится" if rest > 0 else ""))
 
 
 # ------------------------------------------- его сделки из истории ----
@@ -443,7 +482,7 @@ async def loop15() -> None:
 
 async def run_forever() -> None:
     book_stream.add_trade_listener(on_trade)
-    await asyncio.gather(api_loop(), loop15())
+    await asyncio.gather(api_loop(), loop15(), follow_guard.run_forever())
 
 
 # ------------------------------------------------------------ сводка ----
@@ -491,4 +530,5 @@ def lines(since_ts: float = 0, until_ts: float | None = None) -> list[str]:
     elif not api["last_ok"] and until_ts is None:
         out.append("История его сделок: ещё не загружалась (раз в "
                    f"{settings.FOLLOW_POLL_SEC} с)")
+    out += follow_guard.lines(since_ts, until_ts)
     return out

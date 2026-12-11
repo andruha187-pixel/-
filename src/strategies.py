@@ -168,7 +168,12 @@ def rule_text(p: str) -> str:
                 f"{_rs('follow_pmin'):.2f}–{_rs('follow_pmax'):.2f} размером {_follow_sizes_text()} (акций или $) за "
                 f"{_rs('follow_from')}–{_rs('follow_to')} с до конца"
                 + (", сторона = лидер по формуле" if _rs("follow_lead") else "")
-                + f" → та же сторона по ≤{_rs('follow_pmax'):.2f}, одна ставка на окно")
+                + f" → та же сторона по ≤{_rs('follow_pmax'):.2f}, одна ставка на окно"
+                + (f"; 🪜 сигнал за ≥{_rs('follow_split_from')} с — сразу {_rs('follow_split_first'):g}% ставки, "
+                   f"остаток через {_rs('follow_split_wait'):g} с, если цена ещё в коридоре" if _rs("follow_split") else "")
+                + (f"; 🛡 хедж{' (только тест)' if _rs('follow_hedge') == 'test' else ''}: запас по быстрым ценам "
+                   f"< {_rs('follow_hedge_z'):g}σ и другая сторона ≤{_rs('follow_hedge_max'):.2f} — купить её на "
+                   f"столько же акций" if _rs("follow_hedge") in ("on", "test") else ""))
     if p == "lock":
         gap = float(_rs("lock_gap"))
         return (f"за {_rs('lock_from')}–{_rs('lock_to')} с до конца: лидер по формуле Polymarket (средняя Chainlink за "
@@ -1113,9 +1118,14 @@ def _is_buy(t: dict) -> bool:
 
 
 def row_pnl(t: dict, outcome: str) -> float:
+    """Итог ставки; у 👣 с хеджем — вместе с купленной другой стороной (она платит, когда наша сторона проиграла)."""
     if not _is_buy(t):
         return 0.0
-    return (t["shares"] if outcome == t["side"] else 0.0) - t["size_usdc"] - (t["fee_usdc"] or 0.0)
+    pnl = (t["shares"] if outcome == t["side"] else 0.0) - t["size_usdc"] - (t["fee_usdc"] or 0.0)
+    h_sh = t.get("hedge_shares") or 0.0
+    if h_sh > 0:
+        pnl += (h_sh if outcome != t["side"] else 0.0) - (t.get("hedge_usdc") or 0.0) - (t.get("hedge_fee") or 0.0)
+    return pnl
 
 
 async def _official(t: dict, now: float, cache: dict) -> str | None:
@@ -1148,8 +1158,12 @@ async def _official(t: dict, now: float, cache: dict) -> str | None:
 
 def settle_text(t: dict, outcome: str, pnl: float) -> str:
     win = outcome == t["side"]
+    hedge = ""
+    if (t.get("hedge_shares") or 0) > 0:
+        other = "DOWN" if t["side"] == "UP" else "UP"
+        hedge = f" + 🛡 хедж {other} ${t['hedge_usdc']:.2f} по {t['hedge_price']:.3f}"
     return (f"{'🟢' if win else '🔴'} {META[t['strategy']]['short']} {t['asset'].upper()}: исход {outcome}, ставка "
-            f"{t['side']} ${t['size_usdc']:.2f} по {t['price']:.3f} → {pnl:+.2f} USDC")
+            f"{t['side']} ${t['size_usdc']:.2f} по {t['price']:.3f}{hedge} → {pnl:+.2f} USDC")
 
 
 async def settle_trades(now: float | None = None) -> int:
@@ -1179,9 +1193,11 @@ def trade_stats(since_ts: int = 0, live_only: bool = False, p: str | None = None
     settled = [t for t in bets if t["outcome"]]
     wins = sum(1 for t in settled if t["outcome"] == t["side"])
     return {"bets": len(bets), "settled": len(settled), "wins": wins,
-            "pnl": sum(t["pnl_usdc"] or 0.0 for t in settled), "staked": sum(t["size_usdc"] or 0.0 for t in settled),
+            "pnl": sum(t["pnl_usdc"] or 0.0 for t in settled),
+            "staked": sum((t["size_usdc"] or 0.0) + (t.get("hedge_usdc") or 0.0) for t in settled),
             "avg_price": (sum(t["price"] for t in bets) / len(bets)) if bets else None,
-            "skipped": sum(1 for t in rows if str(t["status"] or "").startswith("SKIP"))}
+            "skipped": sum(1 for t in rows if str(t["status"] or "").startswith("SKIP")),
+            "hedged": sum(1 for t in bets if (t.get("hedge_shares") or 0) > 0)}
 
 
 def stats_line(name: str, st: dict) -> str:
@@ -1193,6 +1209,8 @@ def stats_line(name: str, st: dict) -> str:
     if st["settled"]:
         s += (f", выигр. {st['wins']}/{st['settled']}, {st['pnl']:+.2f} $"
               + (f" ({st['pnl'] / st['staked'] * 100:+.1f}%)" if st["staked"] else ""))
+    if st.get("hedged"):
+        s += f", 🛡 с хеджем {st['hedged']}"
     return s
 
 

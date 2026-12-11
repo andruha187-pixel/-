@@ -6,7 +6,9 @@ SQLite-хранилище бота стратегий:
                  (pre: [секунд до открытия, ask UP, ask DOWN, bid UP, bid DOWN, объём ask UP, объём ask DOWN]) и исходы;
   windows4h    — окна 4h: страйк, путь за последние 45 мин [секунд до конца, ask UP, ask DOWN, цена, bid UP, bid DOWN]
                  и исход;
-  trades       — ставки всех стратегий (тестовые и реальные), одна на окно и стратегию;
+  trades       — ставки всех стратегий (тестовые и реальные), одна на окно и стратегию; у 👣 ещё вход частями
+                 (plan_rest — сколько $ отложено на «остаток», part2_* — докупленный остаток) и хедж (hedge_* — купленная
+                 другая сторона: $, акций, цена, комиссия, за сколько секунд до конца);
   follow_signals / follow_his — 👣 След: сигналы «его почерка» из потока сделок и его настоящие сделки из публичной
                  истории (кто есть кто, задержка истории, какие его сделки бот пропустил);
   hf_windows   — последние 75 с окон BTC каждые 0.2 с: цены Binance/фьючерсов/Coinbase, Chainlink, стакан и все
@@ -88,6 +90,15 @@ CREATE TABLE IF NOT EXISTS trades (
     pnl_usdc REAL,
     settled_ts INTEGER,
     note TEXT,
+    plan_rest REAL,
+    part2_usdc REAL,
+    part2_price REAL,
+    part2_t_left REAL,
+    hedge_usdc REAL,
+    hedge_shares REAL,
+    hedge_price REAL,
+    hedge_fee REAL,
+    hedge_t_left REAL,
     UNIQUE(strategy, asset, start_ts, dry_run)
 );
 CREATE INDEX IF NOT EXISTS idx_trades_ts ON trades(ts);
@@ -176,7 +187,10 @@ CREATE TABLE IF NOT EXISTS hf_windows (
 """
 
 # Колонки, добавленные после первой версии: у базы со старой схемой — ALTER TABLE при запуске
-_MIGRATIONS = {"windows": (("k_twap", "REAL"), ("end_twap", "REAL"))}
+TRADE_GUARD_COLUMNS = ("plan_rest", "part2_usdc", "part2_price", "part2_t_left", "hedge_usdc", "hedge_shares",
+                       "hedge_price", "hedge_fee", "hedge_t_left")
+_MIGRATIONS = {"windows": (("k_twap", "REAL"), ("end_twap", "REAL")),
+               "trades": tuple((c, "REAL") for c in TRADE_GUARD_COLUMNS)}
 
 
 @contextmanager
@@ -205,7 +219,8 @@ def _required() -> dict[str, set]:
     later = {t: {c for c, _typ in cols} for t, cols in _MIGRATIONS.items()}
     return {"bot_settings": {"key", "value"},
             "windows": set(WINDOW_COLUMNS) - later.get("windows", set()),
-            "windows4h": set(W4_COLUMNS), "trades": set(TRADE_COLUMNS), "lock_attempts": set(LOCK_COLUMNS),
+            "windows4h": set(W4_COLUMNS), "trades": set(TRADE_COLUMNS) - later.get("trades", set()),
+            "lock_attempts": set(LOCK_COLUMNS),
             "follow_signals": set(FSIG_COLUMNS), "follow_his": set(FHIS_COLUMNS),
             "hf_windows": {"asset", "tf", "start_ts", "path", "trades"}}
 
@@ -399,8 +414,27 @@ def w4_export(since_ts: int) -> list[tuple]:
 TRADE_COLUMNS = [
     "id", "ts", "strategy", "asset", "tf", "start_ts", "end_ts", "slug", "side", "token_id", "t_left", "price_now",
     "strike", "dist_pct", "dist_atr", "mom_pct", "ask", "price", "size_usdc", "shares", "fee_usdc", "dry_run",
-    "status", "order_id", "outcome", "pnl_usdc", "settled_ts", "note",
+    "status", "order_id", "outcome", "pnl_usdc", "settled_ts", "note", *TRADE_GUARD_COLUMNS,
 ]
+_TRADE_UPDATABLE = {"price", "size_usdc", "shares", "fee_usdc", "note", *TRADE_GUARD_COLUMNS}
+
+
+def trade_update(trade_id: int, **f) -> None:
+    """Дописать ставку (👣: докупленный остаток, хедж). Только поля из _TRADE_UPDATABLE."""
+    bad = set(f) - _TRADE_UPDATABLE
+    if bad:
+        raise ValueError(f"неизвестные поля: {bad}")
+    if not f:
+        return
+    cols = list(f)
+    with _conn() as conn:
+        conn.execute(f"UPDATE trades SET {', '.join(f'{c} = ?' for c in cols)} WHERE id = ?",
+                     [f[c] for c in cols] + [int(trade_id)])
+
+
+def trade_get(trade_id: int) -> dict | None:
+    rows = _rows("id = ?", [int(trade_id)])
+    return rows[0] if rows else None
 
 
 def trade_log(**f) -> int | None:

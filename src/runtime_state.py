@@ -63,6 +63,24 @@ def _sec(lo: int, hi: int):
     return lambda v: int(min(hi, max(lo, int(float(v)))))
 
 
+def _range(lo: float, hi: float):
+    return lambda v: round(min(hi, max(lo, float(v))), 3)
+
+
+HEDGE_MODES = {"on": ("on", "да", "yes", "1", "true", "вкл", "реально", "real"),
+               "test": ("test", "тест", "dry"),
+               "off": ("off", "нет", "no", "0", "false", "выкл")}
+
+
+def _hedge_mode(v) -> str:
+    """🛡 хедж 👣: off — нет, test — только в тест-ставках, on — и в реальных."""
+    s = str(v).strip().lower()
+    for mode, words in HEDGE_MODES.items():
+        if s in words:
+            return mode
+    raise ValueError(f"режим хеджа: {v}")
+
+
 def parse_tiers(v) -> list[tuple[int, float]]:
     """«40:1.0,20:0.5,10:0.35» → [(2400, 1.0), (1200, 0.5), (600, 0.35)] (секунды до конца, отрыв %), по убыванию
     времени. Ни одной годной ступени — ValueError."""
@@ -134,6 +152,13 @@ _DEFAULTS = {
     "follow_learned": "",
     "follow_lead": bool(settings.FOLLOW_NEED_LEADER),
     "follow_tf": str(settings.FOLLOW_TF),
+    "follow_split": bool(settings.FOLLOW_SPLIT),
+    "follow_split_from": _sec(0, 300)(settings.FOLLOW_SPLIT_FROM_SEC),
+    "follow_split_first": _range(5, 95)(settings.FOLLOW_SPLIT_FIRST_PCT),
+    "follow_split_wait": _range(1, 30)(settings.FOLLOW_SPLIT_WAIT_SEC),
+    "follow_hedge": _hedge_mode(settings.FOLLOW_HEDGE),
+    "follow_hedge_z": _range(0.1, 3)(settings.FOLLOW_HEDGE_Z),
+    "follow_hedge_max": _range(0.01, 0.5)(settings.FOLLOW_HEDGE_MAX_PRICE),
     "last_report_day": 0,
 }
 
@@ -147,6 +172,9 @@ _CASTERS = {
     "lock_tries": _sec(1, 5),
     "follow_from": _sec(3, 300), "follow_to": _sec(1, 299), "follow_pmin": _price, "follow_pmax": _price,
     "follow_sizes": str, "follow_lead": _bool, "follow_tf": str, "follow_auto": _bool, "follow_learned": str,
+    "follow_split": _bool, "follow_split_from": _sec(0, 300), "follow_split_first": _range(5, 95),
+    "follow_split_wait": _range(1, 30), "follow_hedge": _hedge_mode, "follow_hedge_z": _range(0.1, 3),
+    "follow_hedge_max": _range(0.01, 0.5),
 }
 for _p in STRATS:
     _CASTERS.update({f"{_p}_on": _bool, f"{_p}_live": _bool, f"{_p}_stake": _stake, f"{_p}_mode": _mode,
