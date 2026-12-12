@@ -156,6 +156,8 @@ _DEFAULTS = {
     "follow_split_from": _sec(0, 300)(settings.FOLLOW_SPLIT_FROM_SEC),
     "follow_split_first": _range(5, 95)(settings.FOLLOW_SPLIT_FIRST_PCT),
     "follow_split_wait": _range(1, 30)(settings.FOLLOW_SPLIT_WAIT_SEC),
+    "follow_skip_from": _sec(0, 300)(max(settings.FOLLOW_SKIP_FROM_SEC, settings.FOLLOW_SKIP_TO_SEC)),
+    "follow_skip_to": _sec(0, 300)(min(settings.FOLLOW_SKIP_FROM_SEC, settings.FOLLOW_SKIP_TO_SEC)),
     "follow_hedge": _hedge_mode(settings.FOLLOW_HEDGE),
     "follow_hedge_z": _range(0.1, 3)(settings.FOLLOW_HEDGE_Z),
     "follow_hedge_max": _range(0.01, 0.5)(settings.FOLLOW_HEDGE_MAX_PRICE),
@@ -174,7 +176,7 @@ _CASTERS = {
     "follow_sizes": str, "follow_lead": _bool, "follow_tf": str, "follow_auto": _bool, "follow_learned": str,
     "follow_split": _bool, "follow_split_from": _sec(0, 300), "follow_split_first": _range(5, 95),
     "follow_split_wait": _range(1, 30), "follow_hedge": _hedge_mode, "follow_hedge_z": _range(0.1, 3),
-    "follow_hedge_max": _range(0.01, 0.5),
+    "follow_hedge_max": _range(0.01, 0.5), "follow_skip_from": _sec(0, 300), "follow_skip_to": _sec(0, 300),
 }
 for _p in STRATS:
     _CASTERS.update({f"{_p}_on": _bool, f"{_p}_live": _bool, f"{_p}_stake": _stake, f"{_p}_mode": _mode,

@@ -264,6 +264,27 @@ def on_trade(msg: dict, recv_ms: int | None = None) -> None:
     S._spawn(on_candidate(info, token, price, size, trade_ts, now, trade_side=side or "?"))
 
 
+SKIP_MARK = "⏭"
+
+
+def skip_zone(t_left: float) -> bool:
+    """⏭ Первый сигнал окна за follow_skip_to…follow_skip_from с до конца — окно пропускаем (0 и 0 — выключено)."""
+    hi, lo = float(_rs("follow_skip_from") or 0), float(_rs("follow_skip_to") or 0)
+    return hi > lo and lo - 1e-9 <= t_left < hi - 1e-9
+
+
+def skip_text() -> str:
+    hi, lo = int(_rs("follow_skip_from") or 0), int(_rs("follow_skip_to") or 0)
+    return f"участок {lo}–{hi} с" if hi > lo else "выключен"
+
+
+def _mark_done(key: tuple) -> None:
+    _done.add(key)
+    if len(_done) > 5000:
+        _done.clear()
+        _done.add(key)
+
+
 async def on_candidate(info: tuple, token: str, price: float, size: float, trade_ts: float, now: float,
                        trade_side: str = "BUY") -> int:
     asset, tf, start, end, side, slug = info
@@ -278,15 +299,15 @@ async def on_candidate(info: tuple, token: str, price: float, size: float, trade
         action = f"сделка {trade_side} — не ставим"
     elif key in _done:
         action = "повтор в окне"
+    elif skip_zone(t_left):
+        _mark_done(key)                     # окно целиком: повторный вход ближе к концу на архиве тоже в минусе
+        action = f"{SKIP_MARK} пропуск окна: первый сигнал за {t_left:.0f} с ({skip_text()})"
     elif _rs("follow_lead") and leader and leader != side:
         action = "против лидера по формуле"
     elif ask is None or float(ask) > pmax + 1e-9:
         action = f"нет продавца ≤{pmax:.2f}"
     else:
-        _done.add(key)
-        if len(_done) > 5000:
-            _done.clear()
-            _done.add(key)
+        _mark_done(key)
         tid = _bet(info, token, float(ask), t_left, now, leader, st, price, size)
         action = "ставка" if tid else "ставка: мало объёма"
     return storage.fsig_log(ts=now, trade_ts=trade_ts, asset=asset, tf=tf, start_ts=start, side=side, token_id=token,
@@ -595,6 +616,55 @@ def _median(xs: list) -> float | None:
     return xs[len(xs) // 2] if xs else None
 
 
+def db_outcome(asset: str, tf: str, start: int) -> str | None:
+    """Исход окна по базе, без сети. 5m — официальный. 15m — по средним Chainlink из окон 5m: цена старта — средняя
+    за 60 с до старта окна 5m с тем же началом, итог — средняя последних 60 с окна 5m, которое кончается вместе с 15m
+    (на выгрузке 10–12.12 совпало 44 из 44)."""
+    if tf == "5m":
+        return storage.window_outcome(asset, start)
+    if tf != "15m":
+        return None
+    a, b = storage.window_get(asset, start), storage.window_get(asset, start + STEP15 - 300)
+    if not a or not b or a.get("k_twap") is None or b.get("end_twap") is None:
+        return None
+    return "UP" if float(b["end_twap"]) >= float(a["k_twap"]) else "DOWN"
+
+
+def skip_lines(since_ts: float = 0, until_ts: float | None = None) -> list[str]:
+    """⏭ Пропущенные окна и чем бы кончились: ставка как сейчас, на сторону сигнала, по ask в момент сигнала."""
+    rows = [s for s in storage.fsig_rows(since_ts, until_ts) if str(s["action"] or "").startswith(SKIP_MARK)]
+    if not rows:
+        return []
+    usdc = order_usdc_now()
+    won = lost = unknown = 0
+    plus = minus = 0.0
+    for s in rows:
+        asset = s["asset"] or "btc"
+        o = db_outcome(asset, s["tf"], int(s["start_ts"]))
+        p = float(s["ask"] or s["price"] or 0)
+        if o is None or not 0 < p < 1:
+            unknown += 1
+            continue
+        fee = S.fee_for(asset, s["tf"], usdc, p)
+        if o == s["side"]:
+            won += 1
+            plus += usdc / p - usdc - fee
+        else:
+            lost += 1
+            minus += usdc + fee
+    line = f"{SKIP_MARK} Пропущено окон ({skip_text()}): {len(rows)}"
+    if won or lost:
+        line += (f" — по ${usdc:g} выиграли бы {won} (+${plus:.2f}), проиграли бы {lost} (−${minus:.2f}): "
+                 f"пропуск {'сберёг' if minus >= plus else 'стоил'} ${abs(minus - plus):.2f}")
+    if unknown:
+        line += f"; итог ещё неизвестен: {unknown}"
+    return [line]
+
+
+def order_usdc_now() -> float:
+    return S.order_usdc("follow", round(S.price_range("follow")[1], 2))
+
+
 def lines(since_ts: float = 0, until_ts: float | None = None) -> list[str]:
     out = []
     sig = storage.fsig_rows(since_ts, until_ts)
@@ -615,6 +685,7 @@ def lines(since_ts: float = 0, until_ts: float | None = None) -> list[str]:
                 w = sum(1 for t in ts if t["outcome"] == t["side"])
                 pnl = sum(t["pnl_usdc"] or 0 for t in ts)
                 out.append(f"  тест-ставки {name}: {len(ts)}, выигр. {w}, {pnl:+.2f} $")
+    out += skip_lines(since_ts, until_ts)
     his = [h for h in storage.fhis_rows(max(since_ts, api["started"] - 5), until_ts)
            if h["tf"] in tfs() and (h["asset"] or "") in S.coins("follow")
            and h["t_left"] is not None and float(_rs("follow_to")) <= h["t_left"] <= float(_rs("follow_from"))]

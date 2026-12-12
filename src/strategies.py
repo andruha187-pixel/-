@@ -169,8 +169,11 @@ def rule_text(p: str) -> str:
                 f"{_rs('follow_from')}–{_rs('follow_to')} с до конца"
                 + (", сторона = лидер по формуле" if _rs("follow_lead") else "")
                 + f" → та же сторона по ≤{_rs('follow_pmax'):.2f}, одна ставка на окно"
-                + (f"; 🪜 сигнал за ≥{_rs('follow_split_from')} с — сразу {_rs('follow_split_first'):g}% ставки, "
-                   f"остаток через {_rs('follow_split_wait'):g} с, если цена ещё в коридоре" if _rs("follow_split") else "")
+                + (f"; 🪜 сигнал за ≥{_rs('follow_split_from')} с — сразу {_rs('follow_split_first'):g}% ставки (не "
+                   f"меньше 5 акций), остаток через {_rs('follow_split_wait'):g} с, если цена ещё в коридоре и лидер "
+                   f"тот же" if _rs("follow_split") else "")
+                + (f"; ⏭ первый сигнал за {_rs('follow_skip_to')}–{_rs('follow_skip_from')} с — окно пропускаем"
+                   if int(_rs("follow_skip_from") or 0) > int(_rs("follow_skip_to") or 0) else "")
                 + (f"; 🛡 хедж{' (только тест)' if _rs('follow_hedge') == 'test' else ''}: запас по быстрым ценам "
                    f"< {_rs('follow_hedge_z'):g}σ и другая сторона ≤{_rs('follow_hedge_max'):.2f} — купить её на "
                    f"столько же акций" if _rs("follow_hedge") in ("on", "test") else ""))
