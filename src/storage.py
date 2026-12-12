@@ -13,8 +13,9 @@ SQLite-хранилище бота стратегий:
                  истории (кто есть кто, задержка истории, какие его сделки бот пропустил);
   hf_windows   — последние 75 с окон BTC каждые 0.2 с: цены Binance/фьючерсов/Coinbase, Chainlink, стакан и все
                  сделки рынка (для разбора, откуда берёт данные hanbaoji888);
-  lock_attempts — каждая попытка входа 🔒 Замка: тест/реально, предподписанный ордер или обычный, задержка ответа
-                 биржи, исполнилось ли и по какой цене, ask через 0.5 и 1 с после сигнала (держится ли цена).
+  lock_attempts — каждая попытка входа 🔒 Замка и 🛡 Сейфа (колонка strategy): тест/реально, предподписанный ордер
+                 или обычный, задержка ответа биржи, исполнилось ли и по какой цене, ask через 0.5 и 1 с после сигнала
+                 (держится ли цена), у 🛡 — запас Z по Chainlink и по быстрым ценам бирж (z, z_fast).
 В windows ещё k_twap / end_twap — средняя Chainlink за 60 с до старта и за последние 60 с окна (по ним Polymarket
 решает исход).
 """
@@ -189,8 +190,11 @@ CREATE TABLE IF NOT EXISTS hf_windows (
 # Колонки, добавленные после первой версии: у базы со старой схемой — ALTER TABLE при запуске
 TRADE_GUARD_COLUMNS = ("plan_rest", "part2_usdc", "part2_price", "part2_t_left", "hedge_usdc", "hedge_shares",
                        "hedge_price", "hedge_fee", "hedge_t_left")
+TRADE_LATER_COLUMNS = ("z",)                                   # 🛡 Сейф: запас Z в момент входа
+LOCK_LATER_COLUMNS = (("strategy", "TEXT"), ("z", "REAL"), ("z_fast", "REAL"))   # попытки 🛡 — в той же таблице
 _MIGRATIONS = {"windows": (("k_twap", "REAL"), ("end_twap", "REAL")),
-               "trades": tuple((c, "REAL") for c in TRADE_GUARD_COLUMNS)}
+               "trades": tuple((c, "REAL") for c in TRADE_GUARD_COLUMNS + TRADE_LATER_COLUMNS),
+               "lock_attempts": LOCK_LATER_COLUMNS}
 
 
 @contextmanager
@@ -220,7 +224,7 @@ def _required() -> dict[str, set]:
     return {"bot_settings": {"key", "value"},
             "windows": set(WINDOW_COLUMNS) - later.get("windows", set()),
             "windows4h": set(W4_COLUMNS), "trades": set(TRADE_COLUMNS) - later.get("trades", set()),
-            "lock_attempts": set(LOCK_COLUMNS),
+            "lock_attempts": set(LOCK_COLUMNS) - later.get("lock_attempts", set()),
             "follow_signals": set(FSIG_COLUMNS), "follow_his": set(FHIS_COLUMNS),
             "hf_windows": {"asset", "tf", "start_ts", "path", "trades"}}
 
@@ -414,7 +418,7 @@ def w4_export(since_ts: int) -> list[tuple]:
 TRADE_COLUMNS = [
     "id", "ts", "strategy", "asset", "tf", "start_ts", "end_ts", "slug", "side", "token_id", "t_left", "price_now",
     "strike", "dist_pct", "dist_atr", "mom_pct", "ask", "price", "size_usdc", "shares", "fee_usdc", "dry_run",
-    "status", "order_id", "outcome", "pnl_usdc", "settled_ts", "note", *TRADE_GUARD_COLUMNS,
+    "status", "order_id", "outcome", "pnl_usdc", "settled_ts", "note", *TRADE_GUARD_COLUMNS, *TRADE_LATER_COLUMNS,
 ]
 _TRADE_UPDATABLE = {"price", "size_usdc", "shares", "fee_usdc", "note", *TRADE_GUARD_COLUMNS}
 
@@ -494,8 +498,18 @@ def trades_export(since_ts: int) -> list[tuple]:
 
 LOCK_COLUMNS = ["id", "ts", "asset", "start_ts", "try_no", "mode", "path", "side", "t_left", "ask", "cap", "usdc",
                 "k_twap", "f_twap", "price_now", "gap_pct", "flip_pct", "latency_ms", "since_signal_ms", "filled_usdc",
-                "filled_shares", "fill_price", "status", "error", "ask_after_05", "ask_after_1"]
+                "filled_shares", "fill_price", "status", "error", "ask_after_05", "ask_after_1",
+                *(c for c, _typ in LOCK_LATER_COLUMNS)]
 _LOCK_FIELDS = set(LOCK_COLUMNS) - {"id"}
+
+
+def _strategy_filter(strategy: str | None) -> tuple[str, list]:
+    """Попытки 🔒 Замка старых версий записаны без strategy — считаем их 🔒."""
+    if not strategy:
+        return "", []
+    if strategy == "lock":
+        return " AND (strategy IS NULL OR strategy = 'lock')", []
+    return " AND strategy = ?", [strategy]
 
 
 def lock_attempt_log(**f) -> int:
@@ -521,7 +535,9 @@ def lock_attempt_update(attempt_id: int, **f) -> None:
                      [f[c] for c in cols] + [int(attempt_id)])
 
 
-def lock_attempts(since_ts: float = 0, mode: str | None = None, until_ts: float | None = None) -> list[dict]:
+def lock_attempts(since_ts: float = 0, mode: str | None = None, until_ts: float | None = None,
+                  strategy: str | None = None) -> list[dict]:
+    """Попытки входа (🔒 Замок и 🛡 Сейф — колонка strategy; без strategy — все)."""
     q = f"SELECT {', '.join(LOCK_COLUMNS)} FROM lock_attempts WHERE ts >= ?"
     args: list = [float(since_ts)]
     if until_ts is not None:
@@ -530,14 +546,16 @@ def lock_attempts(since_ts: float = 0, mode: str | None = None, until_ts: float 
     if mode:
         q += " AND mode = ?"
         args.append(mode)
+    extra, extra_args = _strategy_filter(strategy)
     with _conn() as conn:
-        rows = conn.execute(q + " ORDER BY ts", args).fetchall()
+        rows = conn.execute(q + extra + " ORDER BY ts", args + extra_args).fetchall()
     return [dict(zip(LOCK_COLUMNS, r)) for r in rows]
 
 
 def lock_attempts_export(since_ts: float = 0) -> list[tuple]:
+    cols = ["COALESCE(strategy, 'lock')" if c == "strategy" else c for c in LOCK_COLUMNS]
     with _conn() as conn:
-        return conn.execute(f"SELECT {', '.join(LOCK_COLUMNS)} FROM lock_attempts WHERE ts >= ? ORDER BY ts",
+        return conn.execute(f"SELECT {', '.join(cols)} FROM lock_attempts WHERE ts >= ? ORDER BY ts",
                             (float(since_ts),)).fetchall()
 
 

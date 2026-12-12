@@ -2,8 +2,8 @@
 Настройки, которые меняются кнопками в Telegram: стартовые значения — из config (переменные окружения), дальше —
 в базе (bot_settings) и переживают рестарт, если база на постоянном томе.
 
-Стратегии — по префиксу: imp (⚡ Импульс 5m), reb (↩️ Откат 5m), f4 (🕓 Фаворит 4h), lock (🔒 Замок 5m). У каждой:
-вкл/выкл (_on),
+Стратегии — по префиксу: safe (🛡 Сейф 5m), imp (⚡ Импульс 5m), reb (↩️ Откат 5m), f4 (🕓 Фаворит 4h), lock (🔒 Замок
+5m), follow (👣 След). У каждой: вкл/выкл (_on),
 🔴 реально (_live, иначе только тест), монеты (_coins), ставка: $ (_stake) или % банка (_pct, режим _mode).
 """
 from __future__ import annotations
@@ -12,7 +12,7 @@ import builtins
 from config import settings
 from src import storage
 
-STRATS = ("imp", "reb", "f4", "lock", "follow")
+STRATS = ("safe", "imp", "reb", "f4", "lock", "follow")
 PRICE_LIMITS = (0.05, 0.99)
 STAKE_LIMITS = (1.0, 1000.0)
 PCT_LIMITS = (0.1, 100.0)
@@ -104,6 +104,29 @@ def _tiers_csv(v) -> str:
     return ",".join(f"{sec / 60:g}:{pct:g}" for sec, pct in parse_tiers(v))
 
 
+def parse_zrules(v) -> list[tuple[int, float]]:
+    """🛡 «10:3,15:4,20:6,62:12» → [(10, 3.0), (15, 4.0), (20, 6.0), (62, 12.0)]: за ≤N с до конца нужен запас Z≥M
+    (по возрастанию секунд; участок N — от предыдущего N до этого). Ни одного годного порога — ValueError."""
+    out = {}
+    for part in str(v or "").replace(";", ",").split(","):
+        if ":" not in part:
+            continue
+        a, b = part.split(":", 1)
+        try:
+            sec, z = float(a.strip()), float(b.strip().lstrip("≥>=").strip())
+        except ValueError:
+            continue
+        if 3 <= sec <= 290 and 0 < z <= 100:
+            out[int(round(sec))] = round(z, 2)
+    if not out:
+        raise ValueError("нужны пороги «секунд:Z», например «10:3, 15:4, 20:6, 62:12»")
+    return sorted(out.items())
+
+
+def _zrules_csv(v) -> str:
+    return ",".join(f"{sec}:{z:g}" for sec, z in parse_zrules(v))
+
+
 def _strat_defaults(p: str, on: bool, live: bool, coins: str, usd: float, pct: float, coins_fn=_coins_csv) -> dict:
     return {f"{p}_on": on, f"{p}_live": live, f"{p}_coins": coins_fn(coins), f"{p}_stake": _stake(usd),
             f"{p}_mode": "pct" if pct > 0 else "usd", f"{p}_pct": _pct(pct if pct > 0 else 1.0)}
@@ -113,6 +136,15 @@ _DEFAULTS = {
     "dry_run": settings.DRY_RUN,
     "stop": max(0.0, settings.STOP_USDC),
     "bank_manual": max(0.0, settings.BANK_USDC),
+    **_strat_defaults("safe", settings.SAFE_ON, settings.SAFE_LIVE, settings.SAFE_COINS, settings.SAFE_STAKE_USDC,
+                      settings.SAFE_STAKE_PCT),
+    "safe_long": _coins_csv(settings.SAFE_LONG_COINS),
+    "safe_rules": _zrules_csv(settings.SAFE_RULES),
+    "safe_to": _sec(2, 30)(settings.SAFE_TO_SEC),
+    "safe_pmin": _price(min(settings.SAFE_MIN_PRICE, settings.SAFE_MAX_PRICE)),
+    "safe_pmax": _price(max(settings.SAFE_MIN_PRICE, settings.SAFE_MAX_PRICE)),
+    "safe_fast": bool(settings.SAFE_FAST),
+    "safe_tries": _sec(1, 10)(settings.SAFE_MAX_ORDERS),
     **_strat_defaults("imp", settings.IMP_ON, settings.IMP_LIVE, settings.IMP_COINS, settings.IMP_STAKE_USDC,
                       settings.IMP_STAKE_PCT),
     "imp_from": _sec(10, 295)(max(settings.IMP_FROM_SEC, settings.IMP_TO_SEC)),
@@ -166,6 +198,8 @@ _DEFAULTS = {
 
 _CASTERS = {
     "dry_run": _bool, "stop": _nonneg, "bank_manual": _nonneg, "last_report_day": lambda v: int(float(v)),
+    "safe_long": _coins_csv, "safe_rules": _zrules_csv, "safe_to": _sec(2, 30), "safe_pmin": _price,
+    "safe_pmax": _price, "safe_fast": _bool, "safe_tries": _sec(1, 10),
     "imp_from": _sec(10, 295), "imp_to": _sec(5, 290), "imp_pmin": _price, "imp_pmax": _price,
     "imp_atr": _nonneg, "imp_mom": _nonneg,
     "reb_up": _nonneg, "reb_from": _sec(10, 295), "reb_to": _sec(5, 290), "reb_pmax": _price,
@@ -221,3 +255,12 @@ def toggle_coin(p: str, asset: str) -> bool:
 
 def tiers() -> list[tuple[int, float]]:
     return parse_tiers(_state.get("f4_tiers"))
+
+
+def zrules() -> list[tuple[int, float]]:
+    return parse_zrules(_state.get("safe_rules"))
+
+
+def long_coins() -> list[str]:
+    """🛡: монеты, которым можно входить раньше, чем за SAFE_SHORT_SEC с до конца."""
+    return [a for a in str(_state.get("safe_long") or "").split(",") if a]

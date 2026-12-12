@@ -11,8 +11,9 @@
                        публичной истории (задержка истории, поймал ли бот);
     *_hf_btc.zip     — последние 75 с окон BTC 5m/15m за сутки, каждые 0.2 с: Binance спот/фьючерсы, Coinbase,
                        Chainlink, стакан + все сделки рынка с мс (разбор источника данных hanbaoji888);
-    *_lock_attempts.csv — попытки 🔒 Замка: тест/реально, готовый ордер или обычный, задержка ответа биржи (мс),
-                       от сигнала (мс), исполнилось ли и почём, ask лидера через 0.5 и 1 с после сигнала.
+    *_lock_attempts.csv — попытки 🔒 Замка и 🛡 Сейфа (колонка strategy): тест/реально, готовый ордер или обычный,
+                       задержка ответа биржи (мс), от сигнала (мс), исполнилось ли и почём, ask лидера через 0.5 и 1 с
+                       после сигнала; у 🛡 — запас Z по Chainlink и по быстрым ценам бирж (z, z_fast).
   Раз в сутки (в REPORT_HOUR_UTC) — итог за прошедшие сутки по стратегиям и файл ставок за них.
 """
 from __future__ import annotations
@@ -104,7 +105,7 @@ def build_files(since_ts: int = 0, now: float | None = None) -> list[tuple[str, 
     la = storage.lock_attempts_export(since_ts)
     if la:
         files.append((_write(f"{base}_lock_attempts.csv", _csv_bytes(storage.LOCK_COLUMNS, la)),
-                      f"🔒 Попытки Замка: {len(la)}"))
+                      f"🔒🛡 Попытки Замка и Сейфа: {len(la)}"))
     return files
 
 
@@ -136,6 +137,8 @@ def day_summary(day: int) -> str:
             lines.append(S.stats_line(f"{S.META[p]['short']} реальные", r_day))
         if p == "lock":
             lines += ["  " + x for x in S.lock_lines(day, day + DAY)]
+        if p == "safe":
+            lines += ["  " + x for x in S.safe_lines(day, day + DAY)]
         if p == "follow":
             from src import follow
             lines += ["  " + x for x in follow.lines(day, day + DAY)]

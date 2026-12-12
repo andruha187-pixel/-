@@ -16,6 +16,14 @@
    поэтому проверка — по каждому изменению стакана (и не реже LOCK_POLL_MS мс), реальные ордера подписаны заранее
    (src/presign.py), соединение с биржей «разогрето» за LOCK_WARM_SEC с до участка: в момент сигнала — только отправка.
    Каждая попытка пишется в lock_attempts (задержка ответа биржи, исполнилось ли, держалась ли цена).
+🛡 Сейф 5m (safe) — «сделки, которые не проигрывают» (разбор 12.12). Тот же прогноз итога, что у 🔒, плюс запас
+   Z = |прогноз итоговой средней − страйк| ÷ разброс итоговой средней на оставшееся время (σ — 2-секундные приращения
+   Chainlink за последние 60 с, ровно как в архиве, на котором подбирали пороги). Порог растёт с временем до конца:
+   за 6–10 с Z≥3, 10–15 с — 4, 15–20 с — 6, 20–62 с — 12 (safe_rules); дальше 15 с — только монеты safe_long (BTC).
+   По BTC ещё и быстрые цены бирж должны давать запас не ниже порога. Ask лидера 0.95–0.99. Архив 20.10–12.12: BTC 154
+   ставки, ETH за 6–15 с 44 — ни одного проигрыша, +2.7% на ставку. Тот же быстрый цикл, что у 🔒 (по каждому
+   изменению стакана), ордера подписаны заранее; не исполнилось — бот ждёт, пока условие снова выполнится, до
+   safe_tries ордеров за окно. Попытки — в lock_attempts (strategy = safe, z, z_fast).
 
 Тестовая ставка — по живому стакану (сколько можно купить не дороже потолка), с комиссией тейкера. Реальная — FAK не
 дороже потолка, если стратегия 🔴, бот в LIVE и дневной стоп не сработал; не исполнилось — снова, пока условие
@@ -24,6 +32,7 @@
 from __future__ import annotations
 import asyncio
 import logging
+import math
 import time
 from collections import Counter, defaultdict
 
@@ -39,8 +48,9 @@ META = {
     "lock": {"name": "🔒 Замок 5m", "short": "🔒 Замок", "tf": "5m"},
     "follow": {"name": "👣 След 5m/15m", "short": "👣 След", "tf": "5m"},
     "follow15": {"name": "👣 След 15m", "short": "👣 След 15m", "tf": "15m"},   # ставки 👣 по окнам 15m
+    "safe": {"name": "🛡 Сейф 5m", "short": "🛡 Сейф", "tf": "5m"},
 }
-ORDER = ("imp", "reb", "f4", "lock", "follow")
+ORDER = ("safe", "imp", "reb", "f4", "lock", "follow")
 MIN_ORDER_SHARES = 5.0        # меньше 5 акций биржа ордер не берёт
 MIN_TRADE_USDC = 1.0          # тестовая покупка меньше — «мало объёма», пробуем дальше
 PRICE_SLIP = 0.01             # потолок — ask + 1¢, но не выше верхней границы цены стратегии
@@ -67,10 +77,12 @@ _tasks: set = set()
 _stop_day = {"day": None}
 _k_cache: dict[tuple, float] = {}              # 🔒 (монета, старт) -> страйк по формуле (средняя 60 с до старта)
 _presign_started: set = set()                  # 🔒 (монета, старт) — подпись для окна уже запускали
-_live_ok: dict[tuple, bool] = {}               # 🔒 (монета, старт) -> реальная разрешена (проверено заранее)
+_live_ok: dict[tuple, bool] = {}               # 🔒/🛡 (стратегия, монета, старт) -> реальная разрешена (заранее)
 _warm_started: set = set()                     # 🔒 старты окон — соединение с биржей перед участком уже грели
-_ping_ms: list = []                            # 🔒 время ответа биржи на запрос-разогрев (последние 50)
-_zone_tokens: set = set()                      # 🔒 токены окон на участке входа: их стакан будит быстрый цикл
+_ping_ms: list = []                            # 🔒/🛡 время ответа биржи на запрос-разогрев (последние 50)
+_zone_tokens: set = set()                      # 🔒/🛡 токены окон на участке входа: их стакан будит быстрый цикл
+_zone_parts: dict = {"lock": set(), "safe": set()}
+_safe_warm = {"ts": 0.0}                       # 🛡 когда последний раз грели соединение с биржей
 _wake: dict = {"event": None}
 _clock = time.time                             # часы 🔒 в реальной покупке (в тестах подменяются)
 
@@ -85,6 +97,9 @@ def reset() -> None:
     _warm_started.clear()
     _ping_ms.clear()
     _zone_tokens.clear()
+    for s in _zone_parts.values():
+        s.clear()
+    _safe_warm["ts"] = 0.0
     presign.reset()
     _done.clear()
     _why_last.clear()
@@ -120,6 +135,8 @@ def price_range(p: str) -> tuple[float, float]:
         return 0.01, float(_rs("reb_pmax"))
     if p == "lock":
         return float(_rs("lock_pmin")), float(_rs("lock_pmax"))
+    if p == "safe":
+        return float(_rs("safe_pmin")), float(_rs("safe_pmax"))
     if p in ("follow", "follow15"):
         return float(_rs("follow_pmin")), float(_rs("follow_pmax"))
     return float(_rs("f4_pmin")), float(_rs("f4_pmax"))
@@ -154,7 +171,27 @@ def bets_text(n: int) -> str:
     return f"{n} {plural(n, 'ставка', 'ставки', 'ставок')}"
 
 
+def safe_rules_text() -> str:
+    """«за 6–10 с Z≥3, 10–15 с Z≥4, 15–20 с Z≥6, 20–62 с Z≥12»."""
+    lo = int(_rs("safe_to"))
+    parts, prev = [], lo
+    for sec, z in runtime_state.zrules():
+        if sec < lo:
+            continue
+        parts.append(f"{prev}–{sec} с Z≥{z:g}")
+        prev = sec
+    return "за " + ", ".join(parts) if parts else "порогов нет"
+
+
 def rule_text(p: str) -> str:
+    if p == "safe":
+        long_c = ", ".join(a.upper() for a in runtime_state.long_coins()) or "ни одной"
+        return (f"лидер по формуле Polymarket и запас Z (насколько прогноз итоговой средней дальше страйка, в «сигмах» "
+                f"обычного хода цены до конца — по последней минуте Chainlink) не меньше порога: {safe_rules_text()}; "
+                f"раньше {settings.SAFE_SHORT_SEC} с до конца — только {long_c}; ask лидера "
+                f"{_rs('safe_pmin'):.2f}–{_rs('safe_pmax'):.2f}"
+                + ("; по BTC и быстрые цены бирж дают запас не ниже порога" if _rs("safe_fast") else "")
+                + f"; до {_rs('safe_tries')} ордеров за окно")
     if p == "imp":
         return (f"за {mmss(_rs('imp_from'))}–{mmss(_rs('imp_to'))} до конца: отрыв ≥{_rs('imp_atr'):g} ATR, ход за "
                 f"{settings.IMP_MOM_SEC} с ≥{_rs('imp_mom'):g}% в ту же сторону, ведущая сторона "
@@ -769,18 +806,18 @@ def _attempt_base(w, info: dict, cap: float, usdc: float) -> dict:
                 price_now=info["price_now"], gap_pct=round(info["gap_pct"], 6), flip_pct=round(info["flip_pct"], 6))
 
 
-def _live_ready(w, now: float) -> bool:
-    """Можно ли по этому окну реальную 🔒 (проверяется заранее, на подходе к участку входа: в момент сигнала — без
+def _live_ready(w, now: float, p: str = "lock") -> bool:
+    """Можно ли по этому окну реальную 🔒/🛡 (проверяется заранее, на подходе к участку входа: в момент сигнала — без
     запросов к базе)."""
-    key = (w.asset, w.start)
+    key = (p, w.asset, w.start)
     v = _live_ok.get(key)
     if v is None:
-        v = bool(live("lock") and live_blocked(now) is None
-                 and not storage.trade_exists("lock", w.asset, w.start, dry_run=False))
+        v = bool(live(p) and live_blocked(now) is None
+                 and not storage.trade_exists(p, w.asset, w.start, dry_run=False))
         if len(_live_ok) > 5000:
             _live_ok.clear()
         _live_ok[key] = v
-    return v and live("lock")
+    return v and live(p)
 
 
 def _enter_lock(w, info: dict, now: float) -> int:
@@ -816,7 +853,8 @@ async def _lock_dry_record(w, info: dict, base: dict, cap: float, usdc: float, n
                           fee_usdc=fee_for(w.asset, "5m", spent, price), dry_run=1, status="DRY", note=note[:300])
     else:
         _why["lock"]["мало объёма в стакане"] += 1
-    att = storage.lock_attempt_log(ts=now, try_no=0, mode="dry", path="dry", **_attempt_base(w, info, cap, usdc),
+    att = storage.lock_attempt_log(ts=now, try_no=0, mode="dry", path="dry", strategy="lock",
+                                   **_attempt_base(w, info, cap, usdc),
                                    filled_usdc=spent, filled_shares=round(spent / price, 4) if price else 0.0,
                                    fill_price=price, status="DRY" if price else "DRY_NOVOL")
     await _lock_dry_check(att, info["token"], time.monotonic() - (time.time() - now))
@@ -894,7 +932,7 @@ async def _lock_live(w, info: dict, base: dict, cap: float, usdc: float, t_sig: 
         lat = (time.monotonic() - t0) * 1000
         since = (time.monotonic() - t_sig) * 1000
         paths.append(path)
-        row = dict(ts=_clock(), try_no=i + 1, mode="live", path=path, latency_ms=round(lat, 1),
+        row = dict(ts=_clock(), try_no=i + 1, mode="live", path=path, strategy="lock", latency_ms=round(lat, 1),
                    since_signal_ms=round(since, 1), **_attempt_base(w, cur, cap, sent))
         if exc is not None:
             if polymarket_client.is_no_fill_error(exc):
@@ -934,9 +972,7 @@ async def _lock_live(w, info: dict, base: dict, cap: float, usdc: float, t_sig: 
         if oid:
             oids.append(oid)
         break                                    # одна покупка на окно
-    if not presign.status["enabled"] and presign.status["disabled_at"] >= t_sig - 1:
-        await notify(f"⚠️ 🔒 Предподпись ордеров не работает: {presign.status['error']} — дальше ордера идут обычной "
-                     "отправкой (медленнее).")
+    await _presign_broke_note(t_sig)
     info_txt = f"путь {' → '.join(paths) or '—'}, попыток {n}"
     if spent <= 0:
         storage.trade_log(**base, price=None, size_usdc=0.0, shares=0.0, fee_usdc=0.0, dry_run=0,
@@ -1003,8 +1039,16 @@ async def _presign_job(tokens: list, cap: float, want: float, n: int, end_ts: in
     was = presign.status["enabled"]
     await presign.prepare(tokens, cap, want, n, end_ts)
     if was and not presign.status["enabled"]:
-        await notify(f"⚠️ 🔒 Предподпись ордеров не работает: {presign.status['error']} — ордера пойдут обычной "
+        await notify(f"⚠️ 🔒🛡 Предподпись ордеров не работает: {presign.status['error']} — ордера пойдут обычной "
                      "отправкой (подпись в момент сигнала, медленнее).")
+
+
+async def _presign_broke_note(t_sig: float) -> None:
+    """Предподпись выключилась во время этой покупки — сказать (один раз: дальше статус уже «выключена»)."""
+    if not presign.status["enabled"] and presign.status["disabled_at"] >= t_sig - 1 and not presign.status.get("told"):
+        presign.status["told"] = True
+        await notify(f"⚠️ 🔒🛡 Предподпись ордеров не работает: {presign.status['error']} — дальше ордера идут обычной "
+                     "отправкой (медленнее).")
 
 
 def lock_tick(now: float | None = None) -> float:
@@ -1046,33 +1090,45 @@ def lock_tick(now: float | None = None) -> float:
             _why_last[key] = info["why"]
             zone.update((w.up, w.down))
         nxt = min(nxt, poll)
-    _zone_tokens.clear()
-    _zone_tokens.update(zone)
+    _set_zone("lock", zone)
     return nxt
 
 
+def _set_zone(part: str, tokens: set) -> None:
+    """Токены окон на участке входа 🔒 и 🛡: изменение их стакана будит быстрый цикл."""
+    _zone_parts[part] = set(tokens)
+    _zone_tokens.clear()
+    for s in _zone_parts.values():
+        _zone_tokens.update(s)
+
+
 def _on_book(token: str, _recv_ms=None, _server_ms=None) -> None:
-    """Слушатель стакана: изменился стакан окна на участке входа 🔒 — проверить условие сразу, не дожидаясь опроса."""
+    """Слушатель стакана: изменился стакан окна на участке входа 🔒/🛡 — проверить условие сразу, не дожидаясь опроса."""
     ev = _wake["event"]
     if ev is not None and token in _zone_tokens:
         ev.set()
 
 
 async def _lock_loop() -> None:
+    """Быстрый цикл 🔒 Замка и 🛡 Сейфа: на участке входа — по каждому изменению стакана и не реже LOCK_POLL_MS мс."""
     ev = asyncio.Event()
     _wake["event"] = ev
     book_stream.add_listener(_on_book)
     last_trim = 0.0
     while True:
         delay = 1.0
+        now = time.time()
+        for fn in (lock_tick, safe_tick):
+            try:
+                delay = min(delay, fn(now))
+            except Exception as exc:  # noqa: BLE001
+                log.warning("%s: %s", fn.__name__, exc)
         try:
-            now = time.time()
-            delay = lock_tick(now)
             if now - last_trim >= 60:
                 last_trim = now
                 presign.trim(now)
         except Exception as exc:  # noqa: BLE001
-            log.warning("lock tick: %s", exc)
+            log.warning("presign trim: %s", exc)
         try:
             await asyncio.wait_for(ev.wait(), timeout=delay)
         except asyncio.TimeoutError:
@@ -1087,8 +1143,12 @@ def _median(xs: list) -> float | None:
 
 def lock_lines(since_ts: float = 0, until_ts: float | None = None) -> list[str]:
     """Сводка попыток 🔒: тест — держится ли цена после сигнала; реальные — исполнилось ли, задержки."""
+    return _attempt_lines("lock", since_ts, until_ts)
+
+
+def _attempt_lines(p: str, since_ts: float = 0, until_ts: float | None = None) -> list[str]:
     out = []
-    dry = storage.lock_attempts(since_ts, "dry", until_ts)
+    dry = storage.lock_attempts(since_ts, "dry", until_ts, strategy=p)
     if dry:
         cap_of = {r["id"]: r["cap"] for r in dry}
         def held(field):
@@ -1103,7 +1163,7 @@ def lock_lines(since_ts: float = 0, until_ts: float | None = None) -> list[str]:
     ping = _median(_ping_ms)
     if ping is not None and until_ts is None:
         out.append(f"Связь с биржей: запрос перед участком входа ~{ping:.0f} мс (медиана из {len(_ping_ms)})")
-    real = storage.lock_attempts(since_ts, "live", until_ts)
+    real = storage.lock_attempts(since_ts, "live", until_ts, strategy=p)
     if real:
         filled = [r for r in real if (r["filled_usdc"] or 0) > 0]
         windows_n = len({(r["asset"], r["start_ts"]) for r in real})
@@ -1114,6 +1174,383 @@ def lock_lines(since_ts: float = 0, until_ts: float | None = None) -> list[str]:
         out.append(f"Реальные попытки: {len(real)} в {windows_n} окнах, купилось в {win_filled} "
                    f"({win_filled / windows_n * 100:.0f}% окон)" + (f"; ответ биржи медиана {lat:.0f} мс" if lat else "")
                    + (f", от сигнала {since:.0f} мс" if since else "") + "; " + ", ".join(f"{k} {v}" for k, v in paths.items()))
+    return out
+
+
+# ------------------------------------------------------------- 🛡 Сейф ----
+
+SAFE_SIG_SPAN = 60.0          # σ — по приращениям Chainlink за последние 60 с…
+SAFE_SIG_STEP = 2.0           # …шагом 2 с (как в архиве, на котором подбирали пороги)
+SAFE_SIG_FLOOR = 2e-6         # σ не меньше 2e-6 цены на √с (совсем тихий рынок — не делим почти на ноль)
+SAFE_HIST_MAX_GAP = 10.0      # дыра в ценах Chainlink дольше — σ не считаем (не гадаем)
+SAFE_RETRY_SEC = 0.25         # пауза после ордера
+SAFE_WATCH_SEC = 0.1          # не исполнилось — как часто проверять, выполнено ли условие снова
+
+
+def safe_sigma(asset: str, now: float, price: float | None = None) -> float | None:
+    """σ цены Chainlink на √секунду: стандартное отклонение 2-секундных приращений за последние 60 с (ровно как на
+    архиве: цена на каждые 2 с — последняя точка не позже этого момента). None — цен за минуту нет, они устарели или в
+    них дыра дольше SAFE_HIST_MAX_GAP."""
+    a = now - SAFE_SIG_SPAN
+    ts, vs = chainlink_feed.points(asset, a - SAFE_HIST_MAX_GAP, now)
+    if len(ts) < 2 or ts[0] > a + SAFE_HIST_MAX_GAP or now - ts[-1] > SAFE_HIST_MAX_GAP:
+        return None
+    for k in range(1, len(ts)):
+        if ts[k] > a and ts[k] - ts[k - 1] > SAFE_HIST_MAX_GAP:
+            return None
+    n = int(round(SAFE_SIG_SPAN / SAFE_SIG_STEP))
+    vals, j = [], 0
+    for i in range(n + 1):
+        g = a + i * SAFE_SIG_STEP
+        while j + 1 < len(ts) and ts[j + 1] <= g + 1e-9:
+            j += 1
+        vals.append(float(vs[j]))
+    d = [vals[i] - vals[i - 1] for i in range(1, len(vals))]
+    mean = sum(d) / len(d)
+    var = max(0.0, sum(x * x for x in d) / len(d) - mean * mean)
+    ref = abs(price if price else vals[-1])
+    return max(math.sqrt(var / SAFE_SIG_STEP), ref * SAFE_SIG_FLOOR)
+
+
+def safe_stdf(sig: float, t_left: float) -> float:
+    """Разброс итоговой средней (Polymarket: средняя Chainlink за последние 60 с окна) на оставшееся время, в $: до
+    начала средней — путь до неё плюс 60/3 с; внутри — только недобранная часть (её вес t/60)."""
+    if t_left >= 60:
+        return sig * math.sqrt(max(t_left - 40.0, 1.0))
+    t = max(t_left, 0.0)
+    return max(sig * (t / 60.0) * math.sqrt(max(t, 1.0) / 3.0), 1e-12)
+
+
+def safe_hi(asset: str) -> float:
+    """С какого времени до конца окна монета может входить: самый дальний порог (у монет не из safe_long — не дальше
+    SAFE_SHORT_SEC)."""
+    top = max((sec for sec, _z in runtime_state.zrules()), default=0)
+    return float(top if asset in runtime_state.long_coins() else min(top, settings.SAFE_SHORT_SEC))
+
+
+def safe_zreq(asset: str, t_left: float) -> float | None:
+    """Какой запас Z нужен за t_left с до конца (None — сюда не входим). Порог «N:Z» действует на [предыдущий N, N):
+    ровно на границе — уже следующий, более строгий (так считал архив: за 10 с — Z≥4, за 20 с — Z≥12); последний
+    порог — включая свой N."""
+    if t_left < float(_rs("safe_to")) - 1e-9 or t_left > safe_hi(asset) + 1e-9:
+        return None
+    rules = runtime_state.zrules()
+    for k, (sec, z) in enumerate(rules):
+        if t_left < sec - 1e-9 or (k == len(rules) - 1 and t_left <= sec + 1e-9):
+            return z
+    return None
+
+
+def safe_z_fast(asset: str, st: dict, sig: float, t_left: float, now: float) -> float | None:
+    """Запас Z в нашу сторону, если вместо последней цены Chainlink взять текущую цену бирж (Binance + Coinbase в шкале
+    Chainlink — они опережают его на 1–2 с). None — быстрых цен нет (не BTC или поток молчит)."""
+    from src import follow_guard
+    est = follow_guard.fast_now(asset, now)
+    if est is None:
+        return None
+    proj = est if not st.get("frac") else st["frac"] * st["part"] + (1 - st["frac"]) * est
+    margin = (proj - st["k"]) if st["side"] == "UP" else (st["k"] - proj)
+    return margin / safe_stdf(sig, t_left)
+
+
+def eval_safe(w, now: float) -> tuple[bool, dict]:
+    """🛡 Сейф: (входим?, подробности). w — текущее окно 5m."""
+    info = {"t_left": w.end - now}
+    zreq = safe_zreq(w.asset, info["t_left"])
+    if zreq is None:
+        return False, dict(info, why="вне участка входа")
+    st, why = lock_state(w.asset, w.start, w.end, now)
+    if st is None:
+        return False, dict(info, why=why)
+    token = w.up if st["side"] == "UP" else w.down
+    info.update(st, token=token, strike=st["k"], dist_pct=st["gap_pct"], zreq=zreq)
+    sig = safe_sigma(w.asset, now, st["price_now"])
+    if sig is None:
+        return False, dict(info, why="нет цен Chainlink за последнюю минуту")
+    z = abs(st["proj"] - st["k"]) / safe_stdf(sig, info["t_left"])
+    info.update(sig=sig, z=z)
+    if z < zreq - 1e-9:
+        return False, dict(info, why="запас Z ниже порога")
+    ask = book_stream.best_ask(token)
+    if ask is None:
+        return False, dict(info, why="у лидера нет продавцов (ask пуст)")
+    if not book_stream.is_fresh(token, settings.LOCK_BOOK_MAX_AGE_MS):
+        return False, dict(info, ask=float(ask), why="стакан не обновлялся")
+    info["ask"] = float(ask)
+    lo, hi = price_range("safe")
+    if info["ask"] > hi + 1e-9:
+        return False, dict(info, why=f"цена лидера выше {hi:.2f}")
+    if info["ask"] < lo - 1e-9:
+        return False, dict(info, why=f"цена лидера ниже {lo:.2f}")
+    if _rs("safe_fast"):
+        zf = safe_z_fast(w.asset, st, sig, info["t_left"], now)
+        info["z_fast"] = zf
+        if zf is not None and zf < zreq - 1e-9:
+            return False, dict(info, why="по быстрым ценам бирж запас ниже порога")
+    return True, info
+
+
+def _safe_note(info: dict) -> str:
+    zf = info.get("z_fast")
+    return (f"формула Polymarket: страйк (средняя 60 с до старта) {info['k']:.8g}, прогноз итога {info['proj']:.8g}, "
+            f"набрано {info['frac'] * 100:.0f}% средней; запас Z {info['z']:.2f} (нужно ≥{info['zreq']:g}), "
+            f"σ {info['sig']:.4g}/√с" + (f", по биржам Z {zf:.2f}" if zf is not None else ""))
+
+
+def _safe_attempt_base(w, info: dict, cap: float, usdc: float) -> dict:
+    zf = info.get("z_fast")
+    return dict(_attempt_base(w, info, cap, usdc), strategy="safe", z=round(info["z"], 3),
+                z_fast=round(zf, 3) if zf is not None else None)
+
+
+def _safe_prep(w, t_left: float, hi: float, now: float) -> None:
+    """На подходе к участку и на нём (только если 🛡 🔴 и LIVE): заранее узнать, можно ли реальную (в момент сигнала —
+    без запросов к базе), подписать ордера и держать соединение с биржей тёплым (оно живёт 30 с без запросов)."""
+    if not live("safe") or not _live_ready(w, now, "safe"):
+        return
+    key = ("safe", w.asset, w.start)
+    if settings.SAFE_PRESIGN and presign.status["enabled"] and key not in _presign_started \
+            and t_left <= hi + settings.SAFE_PRESIGN_LEAD_SEC + 1e-9:
+        _presign_started.add(key)
+        if len(_presign_started) > 5000:
+            _presign_started.clear()
+            _presign_started.add(key)
+        cap = round(price_range("safe")[1], 2)
+        _spawn(_presign_job([w.up, w.down], cap, order_usdc("safe", cap), max(1, int(_rs("safe_tries"))), w.end))
+    every = settings.SAFE_WARM_EVERY_SEC
+    if every > 0 and t_left <= hi + settings.LOCK_WARM_SEC + 1e-9 and now - _safe_warm["ts"] >= every:
+        _safe_warm["ts"] = now
+        _spawn(_warm(w.up))
+
+
+def safe_tick(now: float | None = None) -> float:
+    """Проверка 🛡 по всем его монетам. Возвращает, через сколько секунд проверить снова: на участке входа — каждые
+    LOCK_POLL_MS мс (и по каждому изменению стакана), иначе — к началу участка (но не реже раза в секунду)."""
+    now = time.time() if now is None else now
+    if not on("safe"):
+        _set_zone("safe", set())
+        return 1.0
+    lo = float(_rs("safe_to"))
+    poll = max(0.02, settings.LOCK_POLL_MS / 1000.0)
+    lead = max(settings.SAFE_PRESIGN_LEAD_SEC, settings.LOCK_WARM_SEC)
+    nxt = 1.0
+    zone: set = set()
+    for asset in coins("safe"):
+        w = windows.current(asset, now)
+        if w is None:
+            continue
+        hi = safe_hi(asset)
+        if hi < lo:
+            continue
+        t_left = w.end - now
+        key = ("safe", asset, w.start)
+        if lo - 1e-9 <= t_left <= hi + lead and not _check_done(key):
+            _safe_prep(w, t_left, hi, now)
+        if t_left > hi + 1e-9:
+            nxt = min(nxt, max(poll, t_left - hi))
+            continue
+        if _check_done(key):
+            continue
+        if t_left < lo - 1e-9:
+            _passed(key)
+            continue
+        ok, info = eval_safe(w, now)
+        if ok:
+            _enter_safe(w, info, now)
+        else:
+            _why_last[key] = info["why"]
+            zone.update((w.up, w.down))
+        nxt = min(nxt, poll)
+    _set_zone("safe", zone)
+    return nxt
+
+
+def _enter_safe(w, info: dict, now: float) -> int:
+    """Сигнал 🛡: реальная покупка (если 🔴) — сразу отдельной задачей; тестовая ставка и строка попытки — следом."""
+    key = ("safe", w.asset, w.start)
+    _done[key] = True
+    t_sig = time.monotonic()
+    cap = round(price_range("safe")[1], 2)
+    usdc = order_usdc("safe", cap)
+    note = _safe_note(info)
+    base = dict(ts=int(now), strategy="safe", asset=w.asset, tf="5m", start_ts=w.start, end_ts=w.end, slug=w.slug,
+                side=info["side"], token_id=info["token"], t_left=round(info["t_left"], 2),
+                price_now=info["price_now"], strike=round(info["k"], 8), dist_pct=round(info["gap_pct"], 5),
+                dist_atr=None, mom_pct=None, ask=info["ask"], z=round(info["z"], 3))
+    if _live_ready(w, now, "safe"):
+        _spawn(_safe_live(w, info, base, cap, usdc, t_sig, note))
+    elif live("safe"):
+        why = live_blocked(now)
+        if why is None:
+            why = ("по этому окну уже была реальная ставка" if storage.trade_exists("safe", w.asset, w.start, dry_run=False)
+                   else "🔴 включили, когда окно уже подходило к концу — реальные со следующего окна")
+        _live_note["safe"].update(why=why, ts=now)
+    _spawn(_safe_dry_record(w, info, base, cap, usdc, now, note))
+    return 1
+
+
+async def _safe_dry_record(w, info: dict, base: dict, cap: float, usdc: float, now: float, note: str) -> None:
+    """Тестовая ставка 🛡 по живому стакану + строка в lock_attempts + проверка, держится ли ask после сигнала."""
+    price, spent = dry_fill(info["token"], cap, usdc)
+    if price is not None and spent >= MIN_TRADE_USDC:
+        storage.trade_log(**base, price=price, size_usdc=spent, shares=round(spent / price, 4),
+                          fee_usdc=fee_for(w.asset, "5m", spent, price), dry_run=1, status="DRY", note=note[:300])
+    else:
+        _why["safe"]["мало объёма в стакане"] += 1
+    att = storage.lock_attempt_log(ts=now, try_no=0, mode="dry", path="dry", **_safe_attempt_base(w, info, cap, usdc),
+                                   filled_usdc=spent, filled_shares=round(spent / price, 4) if price else 0.0,
+                                   fill_price=price, status="DRY" if price else "DRY_NOVOL")
+    await _lock_dry_check(att, info["token"], time.monotonic() - (time.time() - now))
+
+
+async def _safe_wait(w, side: str, deadline: float) -> tuple[dict | None, str]:
+    """После ордера, который не исполнился (или исполнился частично): ждать, пока условие 🛡 снова выполнится, но не
+    дольше конца участка входа. → (подробности, "") или (None, почему перестали ждать)."""
+    last = ""
+    while time.monotonic() <= deadline:
+        ok, again = eval_safe(w, _clock())
+        if again.get("why") == "вне участка входа":
+            return None, last or "участок входа кончился"
+        if again.get("side") and again["side"] != side:
+            return None, "лидер сменился"
+        if ok:
+            return again, ""
+        last = again.get("why") or last
+        await asyncio.sleep(SAFE_WATCH_SEC)
+    return None, last or "участок входа кончился"
+
+
+async def _safe_live(w, info: dict, base: dict, cap: float, usdc: float, t_sig: float, note: str) -> None:
+    """Реальная покупка 🛡: первый ордер — сразу (готовый, если подписан заранее); не исполнилось или исполнилось
+    частично — ждём, пока условие снова выполнится, и шлём ещё (до safe_tries ордеров за окно, до конца участка).
+    Каждый ордер — строка в lock_attempts (strategy = safe)."""
+    from src import polymarket_client
+    asset, token, side = w.asset, info["token"], info["side"]
+    tries = max(1, int(_rs("safe_tries")))
+    deadline = time.monotonic() + max(0.0, info["t_left"] - float(_rs("safe_to"))) + 0.5
+    spent = shares = 0.0
+    oids: list[str] = []
+    paths: list[str] = []
+    status, last = "", ""
+    first = None
+    cur = info
+    n = 0
+    force_normal = False
+    min_order = max(1.0, round(MIN_ORDER_SHARES * cap + 0.01, 2))
+    while n < tries:
+        if n:
+            await asyncio.sleep(SAFE_RETRY_SEC)
+            again, why = await _safe_wait(w, side, deadline)
+            if again is None:
+                last = why if not spent else last
+                break
+            cur = again
+        want = round(usdc - spent, 2)
+        if want < min_order:
+            break
+        n += 1
+        t0 = time.monotonic()
+        resp, sent, exc, meta = None, want, None, {"path": ""}
+        try:
+            resp, sent = await _lock_send(token, cap, want, meta, force_normal, use_presign=settings.SAFE_PRESIGN)
+        except Exception as e:  # noqa: BLE001
+            exc = e
+        path = meta["path"] or "?"
+        lat = (time.monotonic() - t0) * 1000
+        since = (time.monotonic() - t_sig) * 1000
+        paths.append(path)
+        row = dict(ts=_clock(), try_no=n, mode="live", path=path, latency_ms=round(lat, 1),
+                   since_signal_ms=round(since, 1), **_safe_attempt_base(w, cur, cap, sent))
+        if exc is not None:
+            if polymarket_client.is_no_fill_error(exc):
+                storage.lock_attempt_log(**row, status="NOFILL", error=f"{exc}"[:200], filled_usdc=0.0)
+                last = f"не исполнился по ≤{cap:.2f}"
+                continue
+            storage.lock_attempt_log(**row, status="ERROR", error=f"{exc}"[:200], filled_usdc=0.0)
+            last = f"ошибка: {exc}"[:200]
+            text = f"{exc}".lower()
+            if path == "presigned" and "allowance" in text and not force_normal:
+                force_normal = True                 # обычная отправка SDK сама выдаёт разрешение и повторяет
+                continue
+            if any(m in text for m in _MONEY_MARKERS):            # денег/разрешений нет — дальше бессмысленно
+                await _notify_error("safe", asset, exc)
+                break
+            if path == "presigned":
+                presign.disable(f"ошибка отправки готового ордера: {exc}")
+                continue
+            if polymarket_client.is_fatal_error(exc):
+                await _notify_error("safe", asset, exc)
+                break
+            continue
+        got = _parse_buy(resp, sent, cap)
+        if got is None:
+            storage.lock_attempt_log(**row, status="NOFILL", filled_usdc=0.0)
+            last = f"не исполнился по ≤{cap:.2f}"
+            continue
+        g_usdc, g_sh, oid, status = got
+        storage.lock_attempt_log(**row, status=status or "matched", filled_usdc=g_usdc, filled_shares=round(g_sh, 4),
+                                 fill_price=round(g_usdc / g_sh, 4) if g_sh else None)
+        spent += g_usdc
+        shares += g_sh
+        if first is None:
+            first = (lat, since, cur, path)
+        if oid:
+            oids.append(oid)
+        if usdc - spent < min_order:
+            break
+    await _presign_broke_note(t_sig)
+    info_txt = f"путь {' → '.join(paths) or '—'}, ордеров {n}"
+    if spent <= 0:
+        storage.trade_log(**base, price=None, size_usdc=0.0, shares=0.0, fee_usdc=0.0, dry_run=0,
+                          status="SKIP_NOFILL", note=(info_txt + (f"; {last}" if last else "") + "; " + note)[:300])
+        _live_note["safe"].update(why=last or "не исполнилось", ts=time.time())
+        return
+    lat, since, c0, fill_path = first
+    price = round(spent / shares, 4) if shares > 0 else cap
+    row = dict(base, ts=int(time.time()), t_left=round(c0["t_left"], 2), ask=c0.get("ask"), z=round(c0["z"], 3))
+    part = f"; куплено ${spent:.2f} из ${usdc:.2f} ({last})" if usdc - spent >= min_order and last else ""
+    storage.trade_log(**row, price=price, size_usdc=round(spent, 2), shares=round(shares, 4),
+                      fee_usdc=fee_for(asset, "5m", spent, price), dry_run=0, status=status or "matched",
+                      order_id=",".join(oids)[:500],
+                      note=(f"{info_txt}, ответ биржи {lat:.0f} мс, от сигнала {since:.0f} мс{part}; " + note)[:300])
+    _spawn(refresh_bank(force=True))
+    await notify(f"✅ 🛡 Сейф {asset.upper()}: {side} ${spent:.2f} по {price:.3f} за {c0['t_left']:.0f} с до конца, "
+                 f"запас Z {c0['z']:.1f} (ответ биржи {lat:.0f} мс, "
+                 f"{'готовый ордер' if fill_path == 'presigned' else 'обычная отправка'})")
+
+
+def safe_lines(since_ts: float = 0, until_ts: float | None = None) -> list[str]:
+    """Сводка 🛡: попытки (как у 🔒), запас Z на входах; сейчас — что видит бот по текущим окнам."""
+    out = _attempt_lines("safe", since_ts, until_ts)
+    zs = [r["z"] for r in storage.lock_attempts(since_ts, "dry", until_ts, strategy="safe") if r.get("z") is not None]
+    if zs:
+        out.append(f"Запас Z на сигналах: медиана {_median(zs):.1f}, самый малый {min(zs):.1f}")
+    if until_ts is None and on("safe"):
+        out += safe_now_lines()
+    return out
+
+
+def safe_now_lines(now: float | None = None) -> list[str]:
+    """Что 🛡 видит прямо сейчас по каждой монете (для экрана стратегии)."""
+    now = time.time() if now is None else now
+    out = []
+    for asset in coins("safe"):
+        w = windows.current(asset, now)
+        if w is None:
+            out.append(f"Сейчас {asset.upper()}: окна нет")
+            continue
+        t_left = w.end - now
+        hi = safe_hi(asset)
+        if t_left > hi + 1e-9:
+            out.append(f"Сейчас {asset.upper()}: до конца окна {mmss(t_left)}, участок входа — с {mmss(hi)}")
+            continue
+        ok, info = eval_safe(w, now)
+        z = info.get("z")
+        out.append(f"Сейчас {asset.upper()}: до конца {t_left:.0f} с"
+                   + (f", лидер {info['side']}" if info.get("side") else "")
+                   + (f", Z {z:.1f} (нужно ≥{info['zreq']:g})" if z is not None else "")
+                   + (f", ask {info['ask']:.2f}" if info.get("ask") is not None else "")
+                   + (" — вход" if ok else f" — {info.get('why', '')}"))
     return out
 
 

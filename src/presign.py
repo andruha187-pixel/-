@@ -1,5 +1,8 @@
 """
-Пул предподписанных ордеров 🔒 Замка и 👣 Следа.
+Пул предподписанных ордеров 🔒 Замка, 🛡 Сейфа и 👣 Следа.
+
+🛡: за SAFE_PRESIGN_LEAD_SEC до участка входа (у BTC — с 62 с до конца, у остальных — с 15 с) — по каждому токену окна
+столько ордеров, сколько ордеров за окно (safe_tries): FAK BUY на сумму ставки с потолком safe_pmax.
 
 👣: за FOLLOW_PRESIGN_LEAD_SEC до участка сигналов — по каждому токену текущих окон BTC (5m и 15m) по одному ордеру на
 каждую нужную сумму: вся ставка, первая часть 🪜 и остаток 🪜 (потолок follow_pmax).
@@ -36,13 +39,14 @@ class Signed:
 
 _pool: dict[str, list[Signed]] = {}
 _busy: set = set()
-status: dict = {"enabled": True, "ok": None, "error": "", "signed": 0, "used": 0, "sign_ms": [], "disabled_at": 0.0}
+status: dict = {"enabled": True, "ok": None, "error": "", "signed": 0, "used": 0, "sign_ms": [], "disabled_at": 0.0,
+                 "told": False}
 
 
 def reset() -> None:
     _pool.clear()
     _busy.clear()
-    status.update(enabled=True, ok=None, error="", signed=0, used=0, sign_ms=[], disabled_at=0.0)
+    status.update(enabled=True, ok=None, error="", signed=0, used=0, sign_ms=[], disabled_at=0.0, told=False)
 
 
 def _match(s: Signed, cap: float, want: float) -> bool:
@@ -120,11 +124,11 @@ def sign_ms() -> float | None:
 
 def status_text(enabled_by_config: bool) -> str:
     if not enabled_by_config:
-        return "⏸ выключена (LOCK_PRESIGN=false) — ордер подписывается в момент сигнала"
+        return "⏸ выключена в настройках (LOCK_PRESIGN / SAFE_PRESIGN=false) — ордер подписывается в момент сигнала"
     if not status["enabled"]:
         return f"❌ не работает: {status['error'] or 'ошибка SDK'} — ордера идут обычной отправкой"
     if status["ok"] is None:
-        return "ещё не было (подписывает, когда 🔒 в 🔴 реально и бот в LIVE)"
+        return "ещё не было (подписывает, когда 🔒, 🛡 или 👣 в 🔴 реально и бот в LIVE)"
     ms = sign_ms()
     from src import polymarket_client
     meth = polymarket_client.post_method()

@@ -2,7 +2,7 @@
 Телеграм: кнопочное меню бота стратегий и уведомления.
 
 /menu — главный экран: режим, по каждой стратегии — вкл/выкл, 🧪/🔴, монеты, ставка, итог за сегодня.
-  ⚡ Импульс / ↩️ Откат / 🕓 Фаворит 4h / 🔒 Замок / 👣 След — экран стратегии: вкл/выкл, 🧪 тест / 🔴 реально (с подтверждением),
+  🛡 Сейф / ⚡ Импульс / ↩️ Откат / 🕓 Фаворит 4h / 🔒 Замок / 👣 След — экран стратегии: вкл/выкл, 🧪 тест / 🔴 реально (с подтверждением),
      монеты (нажатие — вкл/выкл), ставка ($ или % банка), параметры правила (✏️ — своё значение сообщением),
      итоги, почему не было ставок.
   📊 Статистика · 📤 Файлы (ставки, окна 5m с путём и стаканом до открытия, окна 4h) · ⚙️ Общие (стоп, банк)
@@ -27,11 +27,20 @@ TG_TEXT_LIMIT = 4096
 _await: dict = {"kind": None}
 BACK = Btn("◀️ Назад", callback_data="m")
 STAKE_PRESETS = {"imp": (3, 5, 10, 20), "reb": (2, 3, 5, 10), "f4": (5, 10, 20, 50), "lock": (5, 10, 20, 50),
-                 "follow": (5, 10, 20, 50)}
+                 "follow": (5, 10, 20, 50), "safe": (5, 10, 20, 50)}
+PCT_PRESETS = {"safe": (10, 20)}             # кнопки «% банка» (у остальных — только ✏️)
 STOP_PRESETS = (0, 25, 50, 100)
 
 # Что показал архив 20.10–09.12 (ставка $1, комиссия тейкера учтена) — для экранов стратегий
 BACKTEST = {
+    "safe": "Разбор 12.12 «сделки без проигрышей». Архив 20.10–12.12 (53 дня, комиссия учтена): BTC — 154 ставки "
+            "(~3 в день), ETH за 6–15 с — 44: ни одного проигрыша, +2.7% на ставку, в обеих половинах архива; если входить "
+            "на 2 с позже — 92 ставки, тоже 0. Этот код прогнан по тому же архиву — те же 198 окон. Живые сделки 10–12.12: "
+            "из 286 сделок 👣 и 🔒 правило пропустило бы 6 (все в плюс) и отсекло бы все 8 проигрышей.\n"
+            "Честно: 100% не бывает — на XRP, BNB, HYPE тот же фильтр проигрывал (рывки, почти ничьи), поэтому только BTC и "
+            "ETH; у ETH раньше 15 с до конца был проигрыш. Один проигрыш по 0.97 съедает ~36 выигрышей. Сигналов в последние "
+            "недели меньше (~1–2 в день). В стакане BTC по лучшей цене обычно ~$1 200, ETH — ~$140: выше ставку на ETH не "
+            "поднимать.",
     "imp": "Архив 20.10–09.12 (50 дней): BTC 175 ставок +11.1% на ставку, ETH 151 +6.0%, BNB 113 +8.3%, HYPE 116 "
            "+12.2% (обе половины периода в плюсе); SOL +1.7%, XRP −3%, DOGE −2.6% — выключены. Выигрывает ~72% при "
            "средней цене 0.67. С проскальзыванием 1¢ — около +7.7%.",
@@ -153,6 +162,8 @@ PARAMS = {
     "reb": (("win", "⏱ Окно"), ("up", "📈 Порог %"), ("pmax", "💲 Цена ≤")),
     "f4": (("tiers", "📶 Ступени"), ("price", "💲 Цена"), ("minleft", "⏱ Не позже")),
     "lock": (("win", "⏱ Окно"), ("price", "💲 Цена"), ("gap", "📏 Зазор"), ("tries", "🔁 Попытки")),
+    "safe": (("rules", "📶 Пороги Z"), ("price", "💲 Цена"), ("long", "📏 Раньше 15 с"), ("tries", "🔁 Ордеров"),
+             ("fast", "⚡ Биржи")),
     "follow": (("win", "⏱ Окно"), ("price", "💲 Цена"), ("sizes", "📦 Размеры"), ("lead", "🧭 Лидер"),
                ("tf", "🕐 Рынки"), ("split", "🪜 Частями"), ("skip", "⏭ Пропуск"), ("hedge", "🛡 Хедж")),
 }
@@ -174,6 +185,16 @@ PROMPTS = {
                      "«0.002» (0 — без условия; на архиве с 0.002 — меньше ставок, проигрышей чуть реже).",
     ("lock", "tries"): "✏️ Попыток купить 🔒 за окно, если ордер не исполнился (1–5). Столько ордеров и подписываем заранее "
                        "на каждую сторону.",
+    ("safe", "rules"): "✏️ Пороги 🛡 «секунд до конца:Z» через запятую — например «10:3, 15:4, 20:6, 62:12»: за 6–10 с "
+                       "нужен запас Z≥3, 10–15 с — Z≥4, 15–20 с — Z≥6, 20–62 с — Z≥12 (ровно на границе — следующий, "
+                       "более строгий). Это пороги из архива: мягче — появляются проигрыши.",
+    ("safe", "price"): "✏️ Цена лидера 🛡: «0.95-0.99». Верхняя граница — потолок ордера (по ней подписываем заранее).",
+    ("safe", "long"): "✏️ Каким монетам можно входить раньше, чем за 15 с до конца (там пороги Z 6 и 12): «btc» — по "
+                      "архиву только BTC (у ETH там был проигрыш); «btc,eth»; «нет» — всем только за 6–15 с.",
+    ("safe", "tries"): "✏️ Сколько ордеров 🛡 за окно (1–10): не исполнился или исполнился частично — бот ждёт, пока условие "
+                       "снова выполнится, и шлёт ещё (до конца участка входа).",
+    ("safe", "fast"): "✏️ Проверка быстрыми ценами бирж (BTC): «да» — входим, только если и по Binance + Coinbase (они "
+                      "опережают Chainlink на 1–2 с) запас не ниже порога; «нет» — только по Chainlink, как в архиве.",
     ("follow", "win"): "✏️ Где ловить его сделки — секунд до конца окна: «62-5» (у него 7–60, чаще ~42).",
     ("follow", "price"): "✏️ Цена 👣: «0.95-0.99» — и его сделки, и наша покупка (верх — потолок нашего ордера).",
     ("follow", "sizes"): "✏️ Размеры его почерка: «авто» — бот сам берёт их из его последних сделок и обновляет, если он "
@@ -211,6 +232,11 @@ def _current(p: str, kind: str) -> str:
         ("f4", "minleft"): S.mmss(g("f4_min_left")),
         ("lock", "win"): f"{g('lock_from')}–{g('lock_to')} с", ("lock", "price"): f"{g('lock_pmin'):.2f}–{g('lock_pmax'):.2f}",
         ("lock", "gap"): f"{g('lock_gap'):g}%" if g("lock_gap") else "без условия", ("lock", "tries"): f"{g('lock_tries')}",
+        ("safe", "rules"): f"{S.safe_rules_text()} ({g('safe_rules')})",
+        ("safe", "price"): f"{g('safe_pmin'):.2f}–{g('safe_pmax'):.2f}",
+        ("safe", "long"): ", ".join(a.upper() for a in runtime_state.long_coins()) or "ни одной (всем только за 6–15 с)",
+        ("safe", "tries"): f"{g('safe_tries')}",
+        ("safe", "fast"): "да (BTC)" if g("safe_fast") else "нет",
         ("follow", "win"): f"{g('follow_from')}–{g('follow_to')} с",
         ("follow", "price"): f"{g('follow_pmin'):.2f}–{g('follow_pmax'):.2f}", ("follow", "sizes"): _follow_sizes(),
         ("follow", "lead"): "да" if g("follow_lead") else "нет", ("follow", "tf"): str(g("follow_tf")),
@@ -251,6 +277,11 @@ def strat_text(p: str, head: str = "") -> str:
         from src import presign
         lines.append("Предподпись ордеров: " + presign.status_text(settings.LOCK_PRESIGN))
         lines += S.lock_lines()
+    if p == "safe":
+        from src import presign
+        lines.append("Раньше 15 с до конца: " + _current("safe", "long"))
+        lines.append("Предподпись ордеров: " + presign.status_text(settings.SAFE_PRESIGN))
+        lines += S.safe_lines()
     if p == "follow":
         from src import follow
         lines += follow.lines()
@@ -270,7 +301,9 @@ def strat_markup(p: str) -> InlineKeyboardMarkup:
         tuple(coins[:4]), tuple(coins[4:]),
         tuple(Btn(_mark(mode == "usd" and _same(usd, v)) + f"${v:g}", callback_data=f"u:{p}:{v:g}")
               for v in STAKE_PRESETS[p]) + (Btn("✏️ $", callback_data=f"in:{p}:usd"),),
-        (Btn(_mark(mode == "pct") + f"✏️ % банка ({runtime_state.get(f'{p}_pct'):g}%)", callback_data=f"in:{p}:pct"),),
+        tuple(Btn(_mark(mode == "pct" and _same(runtime_state.get(f"{p}_pct"), v)) + f"{v:g}% банка",
+                  callback_data=f"q:{p}:{v:g}") for v in PCT_PRESETS.get(p, ()))
+        + (Btn(_mark(mode == "pct") + f"✏️ % банка ({runtime_state.get(f'{p}_pct'):g}%)", callback_data=f"in:{p}:pct"),),
     ]
     params = [Btn(label, callback_data=f"in:{p}:{kind}") for kind, label in PARAMS[p]]
     rows += [tuple(params[i:i + PARAMS_PER_ROW]) for i in range(0, len(params), PARAMS_PER_ROW)]
@@ -285,6 +318,11 @@ def confirm_strat_live_text(p: str) -> str:
     if p == "lock":
         lines.append("Ордера подписываются заранее (за ~25 с до конца окна), в момент сигнала — только отправка FAK по "
                      f"≤{runtime_state.get('lock_pmax'):.2f}. Каждая попытка — в файле lock_attempts (📤 Файлы).")
+    if p == "safe":
+        lines.append("Ордера подписываются заранее (BTC — за ~70 с до конца окна), в момент сигнала — только отправка FAK "
+                     f"по ≤{runtime_state.get('safe_pmax'):.2f}. Не исполнилось — бот ждёт, пока условие снова выполнится "
+                     f"(до {runtime_state.get('safe_tries')} ордеров за окно). Каждый ордер — в файле lock_attempts "
+                     "(strategy = safe). Начни с $5 на 2–3 дня: проверить, как исполняется.")
     if runtime_state.get("dry_run"):
         lines.append("Бот сейчас в 🧪 DRY RUN — реальные пойдут после «🔴 Включить LIVE» в главном меню.")
     if not settings.POLY_PRIVATE_KEY:
@@ -461,6 +499,29 @@ def apply_input(p: str, kind: str, text: str) -> str:
             rs.set("follow_hedge_max", q)
         rs.set("follow_hedge", word)
         return f"✅ 🛡 Хедж — {_current('follow', 'hedge')}."
+    if p == "safe" and kind == "rules":
+        rs.set("safe_rules", text)
+        return f"✅ Пороги 🛡: {S.safe_rules_text()}."
+    if p == "safe" and kind == "long":
+        low = text.strip().lower()
+        if any(low.startswith(w) for w in _OFF):
+            rs.set("safe_long", "")
+            return "✅ 🛡 всем монетам — только за 6–15 с до конца."
+        got = [x.strip() for x in low.replace(" ", ",").split(",") if x.strip()]
+        bad = [x for x in got if x not in settings.ASSETS]
+        if not got or bad:
+            raise ValueError("монеты через запятую из: " + ", ".join(settings.ASSETS))
+        rs.set("safe_long", got)
+        return f"✅ 🛡 раньше 15 с до конца: {_current('safe', 'long')}."
+    if p == "safe" and kind == "tries":
+        rs.set("safe_tries", int(parse_number(text, 1, 10, allow_off=False)))
+        return f"✅ Ордеров 🛡 за окно: {rs.get('safe_tries')}."
+    if p == "safe" and kind == "fast":
+        t = text.strip().lower()
+        if t not in ("да", "нет", "yes", "no", "1", "0", "вкл", "выкл"):
+            raise ValueError("ответь «да» или «нет»")
+        rs.set("safe_fast", t in ("да", "yes", "1", "вкл"))
+        return "✅ 🛡 проверка быстрыми биржами: " + ("да." if rs.get("safe_fast") else "нет (только Chainlink).")
     if p == "lock" and kind == "gap":
         rs.set("lock_gap", parse_number(text.replace("%", ""), 0, 1))
         return "✅ Зазор 🔒: " + (f"≥{rs.get('lock_gap'):g}%." if rs.get("lock_gap") else "без условия.")
@@ -468,7 +529,7 @@ def apply_input(p: str, kind: str, text: str) -> str:
         v = parse_number(text, 1, 5, allow_off=False)
         rs.set("lock_tries", int(v))
         return f"✅ Попыток 🔒 за окно: {rs.get('lock_tries')}."
-    if kind == "price" and p in ("imp", "f4", "lock", "follow"):
+    if kind == "price" and p in ("imp", "f4", "lock", "follow", "safe"):
         a, b = parse_range(text, *rs.PRICE_LIMITS)
         rs.set(f"{p}_pmin", a)
         rs.set(f"{p}_pmax", b)
@@ -590,6 +651,8 @@ def stats_text() -> str:
             lines.append("  " + S.stats_line("Реальные сегодня", S.trade_stats(day, True, p)))
         if p == "lock":
             lines += ["  " + x for x in S.lock_lines()]
+        if p == "safe":
+            lines += ["  " + x for x in S.safe_lines()]
         if p == "follow":
             from src import follow
             lines += ["  " + x for x in follow.lines()]
@@ -619,7 +682,7 @@ async def handle(data: str) -> tuple[str, InlineKeyboardMarkup]:
     _await["kind"] = None
     if cmd == "s" and len(parts) == 2 and parts[1] in S.META:
         return strat_text(parts[1]), strat_markup(parts[1])
-    if cmd in ("t", "l", "ly", "c", "u") and len(parts) >= 2 and parts[1] in S.META:
+    if cmd in ("t", "l", "ly", "c", "u", "q") and len(parts) >= 2 and parts[1] in S.META:
         p, head = parts[1], ""
         if cmd == "t":
             runtime_state.set(f"{p}_on", not S.on(p))
@@ -643,6 +706,12 @@ async def handle(data: str) -> tuple[str, InlineKeyboardMarkup]:
                 runtime_state.set(f"{p}_stake", v)
                 runtime_state.set(f"{p}_mode", "usd")
                 head = f"✅ Ставка {S.META[p]['short']}: ${v:g}."
+        elif cmd == "q" and len(parts) == 3:
+            v = _float(parts[2])
+            if v is not None and any(_same(v, x) for x in PCT_PRESETS.get(p, ())):
+                runtime_state.set(f"{p}_pct", v)
+                runtime_state.set(f"{p}_mode", "pct")
+                head = f"✅ Ставка {S.META[p]['short']}: {S.stake_text(p)}."
         return strat_text(p, head), strat_markup(p)
     if cmd == "st":
         return stats_text(), _menu((Btn("🔄 Обновить", callback_data="st"), BACK))

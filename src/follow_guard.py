@@ -415,7 +415,7 @@ async def tick(now: float | None = None) -> None:
 async def run_forever() -> None:
     while True:
         try:
-            if S.on("follow") or _pos:
+            if S.on("follow") or S.on("safe") or _pos:      # 🛡 берёт отсюда быстрые цены бирж (разрыв с Chainlink)
                 await tick()
         except Exception as exc:  # noqa: BLE001
             log.warning("👣 защита: %s", exc)
