@@ -1,8 +1,9 @@
 """
 Конфигурация бота стратегий. Все настройки — из переменных окружения; ключи не хардкодим.
 
-Бот торгует пять стратегий на рынках Up/Down Polymarket (разобраны по кошелькам из сканера и проверены на
-архиве 20.10–09.12):
+Бот торгует шесть стратегий на рынках Up/Down Polymarket (разобраны по кошелькам из сканера и проверены на
+архиве 20.10–12.12):
+  🛡 Сейф 5m         — лидер по формуле Polymarket, когда запас до переворота огромный (Z по времени до конца);
   ⚡ Импульс 5m      — сильный ход цены при ещё дешёвой ведущей стороне (0.55–0.72) — покупаем её;
   ↩️ Откат 5m        — после ралли (два окна вверх, рост продолжается) — DOWN на следующее окно до его открытия;
   🕓 Фаворит 4h      — за 40–5 мин до конца 4-часового окна сторона далеко от страйка — покупаем по ≤0.97;
@@ -167,6 +168,33 @@ class Settings:
     FOLLOW_PRESIGN: bool = _get_bool("FOLLOW_PRESIGN", True)
     FOLLOW_PRESIGN_LEAD_SEC: int = _get_int("FOLLOW_PRESIGN_LEAD_SEC", 10)   # подписать за столько с до участка сигналов
     FOLLOW_WARM_EVERY_SEC: int = _get_int("FOLLOW_WARM_EVERY_SEC", 20)      # на участке — лёгкий запрос раз в N с (0 — нет)
+
+    # --- 🛡 Сейф 5m (разбор 12.12: «сделки, которые не проигрывают») ---
+    # Лидер по формуле Polymarket, когда запас до переворота огромный. Z = |прогноз итоговой средней − средняя до старта|
+    # ÷ разброс итоговой средней на оставшееся время (σ — по 2-секундным приращениям Chainlink за последние 60 с).
+    # Порог растёт с временем до конца — SAFE_RULES «до N с : Z≥M»: за 6–10 с нужен Z≥3, 10–15 с — 4, 15–20 с — 6,
+    # 20–62 с — 12. Архив 20.10–12.12 (53 дня): BTC 154 ставки, ETH за 6–15 с — 44, ни одного проигрыша, +2.7% на
+    # ставку (обе половины архива, с задержкой входа 2 с — тоже 0). Дальше SAFE_SHORT_SEC с до конца — только монеты
+    # SAFE_LONG_COINS (у ETH там 1 проигрыш на 36 при Z 15.7). На XRP/BNB/HYPE тот же фильтр проигрывал — не включать.
+    SAFE_ON: bool = _get_bool("SAFE_ON", True)
+    SAFE_LIVE: bool = _get_bool("SAFE_LIVE", False)
+    SAFE_COINS: str = os.getenv("SAFE_COINS", "btc,eth")
+    SAFE_LONG_COINS: str = os.getenv("SAFE_LONG_COINS", "btc")
+    SAFE_SHORT_SEC: int = _get_int("SAFE_SHORT_SEC", 15)       # остальным монетам — только за столько с до конца и ближе
+    SAFE_RULES: str = os.getenv("SAFE_RULES", "10:3,15:4,20:6,62:12")
+    SAFE_TO_SEC: int = _get_int("SAFE_TO_SEC", 6)              # позже не входим
+    SAFE_MIN_PRICE: float = _get_float("SAFE_MIN_PRICE", 0.95)
+    SAFE_MAX_PRICE: float = _get_float("SAFE_MAX_PRICE", 0.99)  # он же потолок ордера
+    # BTC: запас не ниже порога и по быстрым ценам бирж (Binance + Coinbase опережают Chainlink на 1–2 с): рывок против
+    # нас, которого Chainlink ещё не видит, — не входим
+    SAFE_FAST: bool = _get_bool("SAFE_FAST", True)
+    SAFE_STAKE_USDC: float = _get_float("SAFE_STAKE_USDC", 5.0)
+    SAFE_STAKE_PCT: float = _get_float("SAFE_STAKE_PCT", 0.0)
+    SAFE_MAX_ORDERS: int = _get_int("SAFE_MAX_ORDERS", 3)      # ордеров за окно: не исполнилось или исполнилось частично —
+                                                               # снова, когда условие опять выполнено (до конца участка)
+    SAFE_PRESIGN: bool = _get_bool("SAFE_PRESIGN", True)       # подписывать ордера заранее (как у 🔒)
+    SAFE_PRESIGN_LEAD_SEC: int = _get_int("SAFE_PRESIGN_LEAD_SEC", 10)
+    SAFE_WARM_EVERY_SEC: int = _get_int("SAFE_WARM_EVERY_SEC", 20)  # на участке — держать соединение с биржей тёплым
 
     # --- 🔁 Запись (архив для разбора): путь 5m всех монет, стакан следующего окна до открытия, путь 4h ---
     REC_FROM_SEC: int = _get_int("REC_FROM_SEC", 270)
