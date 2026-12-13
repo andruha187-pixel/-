@@ -201,14 +201,36 @@ for _p in STRATS:
 _state: dict = dict(_DEFAULTS)
 
 
+MIGRATIONS = ("migr_safe_price_1213",)
+
+
 def init_from_db() -> None:
     """Вызывать один раз при старте, после storage.init_db(). Битые значения в базе пропускаем."""
-    for key, raw in storage.get_all_settings().items():
+    stored = storage.get_all_settings()
+    for key, raw in stored.items():
         if key in _CASTERS:
             try:
                 _state[key] = _CASTERS[key](raw)
             except (TypeError, ValueError):
                 pass
+    _migrate(stored)
+
+
+def _same(raw, value: float) -> bool:
+    try:
+        return abs(float(raw) - value) < 1e-9
+    except (TypeError, ValueError):
+        return False
+
+
+def _migrate(stored: dict) -> None:
+    """Разовые правки сохранённых настроек (каждая — один раз, отметка в базе)."""
+    if "migr_safe_price_1213" not in stored:
+        # 🛡: старое «по умолчанию» 0.95–0.99 → 0.96–0.98 (входы ровно по 0.95 и 0.99 на архиве проигрывали; см. config)
+        if _same(stored.get("safe_pmin"), 0.95) and _same(stored.get("safe_pmax"), 0.99):
+            set("safe_pmin", 0.96)
+            set("safe_pmax", 0.98)
+        storage.set_setting("migr_safe_price_1213", 1)
 
 
 def get(key: str):
