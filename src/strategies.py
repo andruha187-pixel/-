@@ -5,11 +5,13 @@
    от страйка на ≥ IMP_MIN_ATR ATR и за последние IMP_MOM_SEC секунд прошла ещё ≥ IMP_MOM_PCT % в ту же сторону, а
    ведущая сторона в стакане ещё дешёвая (IMP_MIN_PRICE–IMP_MAX_PRICE) — покупаем её. Архив 20.10–09.12 (7 монет):
    рынок недооценивает такой ход только пока цена ≤0.72 (выше — цена честная).
-↩️ Откат 5m (reb) — как семья BS2W. За REB_FROM_SEC–REB_TO_SEC секунд до открытия следующего окна: текущее окно выше
-   своего страйка на ≥ REB_MIN_UP_PCT %, цена выше, чем минуту назад, а прошлое окно закрылось UP — покупаем DOWN
-   следующего окна по цене ≤ REB_MAX_PRICE (до его открытия). После ралли следующее окно чаще закрывается вниз.
-🕓 Фаворит 4h (f4) — как кошелёк Valet17. Ступени «минут до конца : отрыв %» (по умолчанию 40:1.0, 20:0.5, 10:0.35):
-   ведущая сторона дальше от страйка, чем нужно на этом участке, и стоит F4_MIN_PRICE–F4_MAX_PRICE — покупаем.
+🎯 Недооценка ETH 5m (ethv, только тест) — за ethv_from–ethv_to с до конца лидер ETH по формуле Polymarket стоит
+   ethv_pmin–ethv_pmax, а по архиву при таком запасе Z и времени до конца он выигрывает чаще (таблица src/eth_tables.py)
+   на ≥ ethv_edge — покупаем лидера. Архив, вне выборки: ~15 ставок в день, выигрыш 86% при цене 0.83, +3.2%.
+🏃 Погоня ETH 5m (ethc, только тест; идея открытого бота doge-8) — за ethc_from–ethc_to с до конца прогноз итоговой
+   средней ETH пересёк ±ethc_cross % от страйка, а цена этой стороны ≤ ethc_pmax и ниже её «обычной» цены при таком
+   отрыве (медиана по архиву) на ≥ ethc_lag — покупаем. Архив, вне выборки: ~2 ставки в день, 60% при цене 0.56.
+↩️ Откат и 🕓 Фаворит 4h убраны 12.12 (META оставлены — старые ставки в истории и файлах подписаны).
 🔒 Замок 5m (lock) — как кошелёк hanbaoji888. Polymarket решает окно 5m по средней цене Chainlink за последние 60 с
    против средней за 60 с до старта. За lock_from–lock_to секунд до конца большая часть этой средней уже набрана: бот
    считает прогноз итога и покупает лидера, если его ask lock_pmin–lock_pmax. Хорошие цены здесь исчезают за 1–2 с,
@@ -49,13 +51,14 @@ META = {
     "follow": {"name": "👣 След 5m/15m", "short": "👣 След", "tf": "5m"},
     "follow15": {"name": "👣 След 15m", "short": "👣 След 15m", "tf": "15m"},   # ставки 👣 по окнам 15m
     "safe": {"name": "🛡 Сейф 5m", "short": "🛡 Сейф", "tf": "5m"},
+    "ethv": {"name": "🎯 Недооценка ETH 5m", "short": "🎯 Недооценка ETH", "tf": "5m"},
+    "ethc": {"name": "🏃 Погоня ETH 5m", "short": "🏃 Погоня ETH", "tf": "5m"},
 }
-ORDER = ("safe", "imp", "reb", "f4", "lock", "follow")
+ORDER = ("safe", "imp", "lock", "follow", "ethv", "ethc")
 MIN_ORDER_SHARES = 5.0        # меньше 5 акций биржа ордер не берёт
 MIN_TRADE_USDC = 1.0          # тестовая покупка меньше — «мало объёма», пробуем дальше
 PRICE_SLIP = 0.01             # потолок — ask + 1¢, но не выше верхней границы цены стратегии
 BOOK_MAX_AGE_MS = 30_000      # стакан без обновлений дольше — не входим
-PRE_BOOK_MAX_AGE_MS = 120_000  # стакан следующего окна до открытия обновляется реже
 LIVE_RETRY_SEC = 0.5
 LIVE_MAX_TRIES = 20
 LIVE_MAX_ERRORS = 3
@@ -100,6 +103,7 @@ def reset() -> None:
     for s in _zone_parts.values():
         s.clear()
     _safe_warm["ts"] = 0.0
+    _ethc_prev.clear()
     presign.reset()
     _done.clear()
     _why_last.clear()
@@ -131,15 +135,17 @@ def coins(p: str) -> list[str]:
 def price_range(p: str) -> tuple[float, float]:
     if p == "imp":
         return float(_rs("imp_pmin")), float(_rs("imp_pmax"))
-    if p == "reb":
-        return 0.01, float(_rs("reb_pmax"))
+    if p == "ethv":
+        return float(_rs("ethv_pmin")), float(_rs("ethv_pmax"))
+    if p == "ethc":
+        return 0.01, float(_rs("ethc_pmax"))
     if p == "lock":
         return float(_rs("lock_pmin")), float(_rs("lock_pmax"))
     if p == "safe":
         return float(_rs("safe_pmin")), float(_rs("safe_pmax"))
     if p in ("follow", "follow15"):
         return float(_rs("follow_pmin")), float(_rs("follow_pmax"))
-    return float(_rs("f4_pmin")), float(_rs("f4_pmax"))
+    return 0.01, 0.99                                           # убранные стратегии (старые ставки в истории)
 
 
 def fee_rate(asset: str, tf: str) -> float:
@@ -196,10 +202,14 @@ def rule_text(p: str) -> str:
         return (f"за {mmss(_rs('imp_from'))}–{mmss(_rs('imp_to'))} до конца: отрыв ≥{_rs('imp_atr'):g} ATR, ход за "
                 f"{settings.IMP_MOM_SEC} с ≥{_rs('imp_mom'):g}% в ту же сторону, ведущая сторона "
                 f"{_rs('imp_pmin'):.2f}–{_rs('imp_pmax'):.2f}")
-    if p == "reb":
-        return (f"за {mmss(_rs('reb_from'))}–{mmss(_rs('reb_to'))} до открытия следующего окна: текущее окно "
-                f"≥+{_rs('reb_up'):g}% от страйка, цена выше, чем минуту назад, прошлое окно UP → DOWN следующего "
-                f"окна по ≤{_rs('reb_pmax'):.2f}")
+    if p == "ethv":
+        return (f"за {_rs('ethv_from')}–{_rs('ethv_to')} с до конца: лидер ETH по формуле Polymarket стоит "
+                f"{_rs('ethv_pmin'):.2f}–{_rs('ethv_pmax'):.2f}, а по архиву при таком запасе Z и времени до конца "
+                f"выигрывает чаще, чем стоит, на ≥{_rs('ethv_edge'):.2f} → покупаем лидера; одна ставка на окно")
+    if p == "ethc":
+        return (f"за {_rs('ethc_from')}–{_rs('ethc_to')} с до конца прогноз итоговой средней ETH пересёк "
+                f"±{_rs('ethc_cross'):g}% от страйка, а цена этой стороны ≤{_rs('ethc_pmax'):.2f} и дешевле её "
+                f"обычной цены при таком отрыве на ≥{_rs('ethc_lag'):.2f} → покупаем её; одна ставка на окно")
     if p == "follow":
         return (f"сделка «почерка» кошелька hanbaoji888 в потоке рынка ({', '.join(sorted(_follow_tfs()))}): покупка "
                 f"{_rs('follow_pmin'):.2f}–{_rs('follow_pmax'):.2f} размером {_follow_sizes_text()} (акций или $) за "
@@ -219,9 +229,7 @@ def rule_text(p: str) -> str:
         return (f"за {_rs('lock_from')}–{_rs('lock_to')} с до конца: лидер по формуле Polymarket (средняя Chainlink за "
                 f"последние 60 с против средней за 60 с до старта)" + (f", зазор ≥{gap:g}%" if gap > 0 else "")
                 + f", его ask {_rs('lock_pmin'):.2f}–{_rs('lock_pmax'):.2f}; до {_rs('lock_tries')} попыток за окно")
-    tiers = ", ".join(f"≤{sec // 60} мин ≥{pct:g}%" for sec, pct in runtime_state.tiers())
-    return (f"ступени {tiers}; не позже {mmss(_rs('f4_min_left'))} до конца; ведущая сторона "
-            f"{_rs('f4_pmin'):.2f}–{_rs('f4_pmax'):.2f}")
+    return META.get(p, {}).get("name", p) + " — стратегия убрана"
 
 
 # ----------------------------------------------------------- банк и ставка ----
@@ -358,65 +366,106 @@ def eval_imp(w, now: float) -> tuple[bool, dict]:
     return True, info
 
 
-def eval_reb(cur, nxt, now: float) -> tuple[bool, dict]:
-    """↩️ Откат: cur — текущее окно 5m, nxt — следующее (его рынок уже найден)."""
-    info = {"t_left": nxt.start - now, "side": "DOWN", "token": nxt.down}
-    if cur.strike is None:
-        return False, dict(info, why="нет страйка текущего окна")
-    price = _fresh_price(cur.asset, now)
-    if price is None:
-        return False, dict(info, why="нет свежей цены Chainlink")
-    up = (price - cur.strike) / cur.strike * 100
-    info.update(price_now=price, strike=cur.strike, dist_pct=up)
-    if up < float(_rs("reb_up")) - 1e-12:
-        return False, dict(info, why=f"текущее окно меньше +{_rs('reb_up'):g}%")
-    p60 = chainlink_feed.price_at(cur.asset, now - 60, tolerance_sec=5.0)
-    if p60 is None:
-        return False, dict(info, why="нет цены минуту назад")
-    info["mom_pct"] = (price - p60) / p60 * 100
-    if price <= p60:
-        return False, dict(info, why="за минуту цена не выросла")
-    prev = windows.outcome(cur.asset, cur.start - windows.STEP)
-    if prev != "UP":
-        return False, dict(info, why="прошлое окно не UP" if prev else "исход прошлого окна неизвестен")
-    ask, why = _ask(nxt.down, PRE_BOOK_MAX_AGE_MS)
-    info["ask"] = ask
-    if ask is None:
-        return False, dict(info, why=why or "нет стакана следующего окна")
-    if ask > float(_rs("reb_pmax")) + 1e-9:
-        return False, dict(info, why=f"DOWN дороже {_rs('reb_pmax'):.2f}")
-    return True, info
-
-
-def f4_tier(t_left: float, dist_pct: float) -> tuple[int, float] | None:
-    for sec, pct in runtime_state.tiers():
-        if t_left <= sec + 1e-9 and dist_pct >= pct - 1e-12:
-            return sec, pct
-    return None
-
-
-def eval_f4(w, now: float) -> tuple[bool, dict]:
-    """🕓 Фаворит 4h: w — текущее окно 4h."""
+def eval_ethv(w, now: float) -> tuple[bool, dict]:
+    """🎯 Недооценка ETH: лидер по прогнозу итоговой средней стоит дешевле, чем он по архиву выигрывает (на ≥ ethv_edge)."""
+    from src import eth_tables
     info = {"t_left": w.end - now}
-    if w.strike is None:
-        return False, dict(info, why="нет страйка (бот не застал начало окна)")
-    price = _fresh_price(w.asset, now)
-    if price is None:
-        return False, dict(info, why="нет свежей цены Chainlink")
-    side = "UP" if price > w.strike else "DOWN"
-    token = w.up if side == "UP" else w.down
-    dist = abs(price - w.strike) / w.strike * 100
-    info.update(side=side, token=token, price_now=price, strike=w.strike, dist_pct=dist)
-    if f4_tier(info["t_left"], dist) is None:
-        return False, dict(info, why="отрыв меньше ступени")
+    st, why = lock_state(w.asset, w.start, w.end, now)
+    if st is None:
+        return False, dict(info, why=why)
+    token = w.up if st["side"] == "UP" else w.down
+    info.update(side=st["side"], token=token, price_now=st["price_now"], strike=round(st["k"], 8),
+                dist_pct=st["gap_pct"])
+    sig = safe_sigma(w.asset, now, st["price_now"])
+    if sig is None:
+        return False, dict(info, why="нет цен Chainlink за последнюю минуту")
+    z = abs(st["proj"] - st["k"]) / safe_stdf(sig, info["t_left"])
+    fair = eth_tables.value_fair(info["t_left"], z)
+    info.update(z=z, fair=fair)
+    if fair is None:
+        return False, dict(info, why="по архиву мало данных для такого запаса")
     ask, why = _ask(token, BOOK_MAX_AGE_MS)
     info["ask"] = ask
-    lo, hi = price_range("f4")
     if ask is None:
         return False, dict(info, why=why)
+    lo, hi = price_range("ethv")
     if not lo - 1e-9 <= ask <= hi + 1e-9:
-        return False, dict(info, why=f"цена вне {lo:.2f}–{hi:.2f}")
+        return False, dict(info, why=f"цена лидера вне {lo:.2f}–{hi:.2f}")
+    edge = float(_rs("ethv_edge"))
+    if fair - ask < edge - 1e-9:
+        return False, dict(info, why=f"рынок не дешевле архива на {edge:.2f}")
+    info["note"] = f"лидер по архиву выигрывает {fair * 100:.1f}% (запас Z {z:.2f}), а стоит {ask:.2f}"
     return True, info
+
+
+_ethc_prev: dict = {}          # 🏃 (монета, старт окна) → отрыв прогноза от страйка на прошлой проверке, %
+
+
+def _ethc_check(w, now: float, side: str, dev: float, info: dict) -> tuple[bool, dict]:
+    """🏃: цена стороны side ≤ ethc_pmax и дешевле её «обычной» цены при отрыве dev на ≥ ethc_lag."""
+    from src import eth_tables
+    usual_up = eth_tables.chase_usual_up(info["t_left"], dev)
+    if usual_up is None:
+        return False, dict(info, why="нет «обычной» цены для такого отрыва")
+    token = w.up if side == "UP" else w.down
+    usual = usual_up if side == "UP" else 1.0 - usual_up
+    ask, why = _ask(token, BOOK_MAX_AGE_MS)
+    info.update(side=side, token=token, ask=ask, usual=usual)
+    if ask is None:
+        return False, dict(info, why=why)
+    pmax = float(_rs("ethc_pmax"))
+    if ask > pmax + 1e-9:
+        return False, dict(info, why=f"цена выше {pmax:.2f}")
+    lag = float(_rs("ethc_lag"))
+    if usual - ask < lag - 1e-9:
+        return False, dict(info, why=f"рынок не отстаёт на {lag:.2f}")
+    info["note"] = (f"отрыв {dev:+.3f}% пересёк ±{_rs('ethc_cross'):g}%; обычно {side} стоит {usual:.2f}, "
+                    f"а сейчас {ask:.2f}")
+    return True, info
+
+
+def eval_ethc(w, now: float, track_only: bool = False) -> tuple[bool, dict]:
+    """🏃 Погоня ETH: в момент, когда прогноз итоговой средней пересёк ±ethc_cross % от страйка (между двумя проверками),
+    рынок ещё не догнал — цена этой стороны ниже обычной на ≥ ethc_lag. track_only — только запомнить отрыв (до участка)."""
+    info = {"t_left": w.end - now}
+    st, why = lock_state(w.asset, w.start, w.end, now)
+    if st is None:
+        return False, dict(info, why=why)
+    dev = (st["proj"] - st["k"]) / st["k"] * 100
+    info.update(price_now=st["price_now"], strike=round(st["k"], 8), dist_pct=dev)
+    key = (w.asset, w.start)
+    prev = _ethc_prev.get(key)
+    _ethc_prev[key] = dev
+    if len(_ethc_prev) > 200:
+        for k in sorted(_ethc_prev, key=lambda k: k[1])[:100]:
+            _ethc_prev.pop(k, None)
+    if track_only:
+        return False, dict(info, why="ещё рано")
+    thr = float(_rs("ethc_cross"))
+    if prev is None:
+        return False, dict(info, why="ждём пересечения отрыва")
+    if prev <= thr < dev:
+        side = "UP"
+    elif prev >= -thr > dev:
+        side = "DOWN"
+    else:
+        return False, dict(info, why=f"отрыв не пересекал ±{thr:g}%")
+    return _ethc_check(w, now, side, dev, info)
+
+
+def eval_ethc_hold(w, now: float, side: str) -> tuple[bool, dict]:
+    """🏃 повтор реального ордера: пересечение уже было — условие держится, если отрыв всё ещё за порогом в ту же
+    сторону и цена всё ещё ниже обычной."""
+    info = {"t_left": w.end - now}
+    st, why = lock_state(w.asset, w.start, w.end, now)
+    if st is None:
+        return False, dict(info, why=why)
+    dev = (st["proj"] - st["k"]) / st["k"] * 100
+    info.update(price_now=st["price_now"], strike=round(st["k"], 8), dist_pct=dev)
+    thr = float(_rs("ethc_cross"))
+    if (side == "UP" and dev <= thr) or (side == "DOWN" and dev >= -thr):
+        return False, dict(info, side=side, why="отрыв вернулся за порог")
+    return _ethc_check(w, now, side, dev, info)
 
 
 # ------------------------------------------------------------- вход ----
@@ -470,9 +519,11 @@ def _enter(p: str, asset: str, tf: str, start: int, end: int, slug: str, info: d
                 price_now=info.get("price_now"), strike=info.get("strike"),
                 dist_pct=round(info["dist_pct"], 4) if info.get("dist_pct") is not None else None,
                 dist_atr=round(info["dist_atr"], 3) if info.get("dist_atr") is not None else None,
-                mom_pct=round(info["mom_pct"], 4) if info.get("mom_pct") is not None else None, ask=ask)
+                mom_pct=round(info["mom_pct"], 4) if info.get("mom_pct") is not None else None, ask=ask,
+                z=round(info["z"], 3) if info.get("z") is not None else None)
     tid = storage.trade_log(**base, price=price, size_usdc=spent, shares=round(spent / price, 4),
-                            fee_usdc=fee_for(asset, tf, spent, price), dry_run=1, status="DRY")
+                            fee_usdc=fee_for(asset, tf, spent, price), dry_run=1, status="DRY",
+                            note=(info.get("note") or "")[:300] or None)
     if on(p) and live(p) and not storage.trade_exists(p, asset, start, dry_run=False):
         why = live_blocked(now)
         if why is None:
@@ -482,26 +533,24 @@ def _enter(p: str, asset: str, tf: str, start: int, end: int, slug: str, info: d
     return 1 if tid else 0
 
 
-def _reeval(p: str, asset: str, start: int, now: float) -> tuple[bool, dict]:
+def _reeval(p: str, asset: str, start: int, now: float, side: str | None = None) -> tuple[bool, dict]:
+    w = windows.current(asset, now)
+    if w is None or w.start != start:
+        return False, {"why": "окно сменилось"}
     if p == "imp":
-        w = windows.current(asset, now)
-        return eval_imp(w, now) if w is not None and w.start == start else (False, {"why": "окно сменилось"})
-    if p == "reb":
-        cur, nxt = windows.current(asset, now), windows.upcoming(asset, now)
-        if cur is None or nxt is None or nxt.start != start:
-            return False, {"why": "окно сменилось"}
-        return eval_reb(cur, nxt, now)
-    w = windows.current4(asset, now)
-    return eval_f4(w, now) if w is not None and w.start == start else (False, {"why": "окно сменилось"})
+        return eval_imp(w, now)
+    if p == "ethv":
+        return eval_ethv(w, now)
+    if p == "ethc":
+        return eval_ethc_hold(w, now, side or "UP")
+    return False, {"why": "стратегия убрана"}
 
 
 def _phase_open(p: str, info: dict) -> bool:
     t = info.get("t_left", 0)
-    if p == "imp":
-        return float(_rs("imp_to")) - 1e-9 <= t
-    if p == "reb":
-        return float(_rs("reb_to")) - 1e-9 <= t
-    return float(_rs("f4_min_left")) - 1e-9 <= t
+    if p in ("imp", "ethv", "ethc"):
+        return float(_rs(f"{p}_to")) - 1e-9 <= t
+    return False
 
 
 async def _live_buy(token: str, cap: float, usdc: float):
@@ -572,7 +621,7 @@ async def _enter_live(p: str, asset: str, tf: str, start: int, end: int, info: d
     for i in range(LIVE_MAX_TRIES):
         t_now = now + (time.monotonic() - t0)
         if i:
-            ok, again = _reeval(p, asset, start, t_now)
+            ok, again = _reeval(p, asset, start, t_now, side)
             if again.get("t_left") is None or not _phase_open(p, again):
                 last = last or again.get("why") or "участок входа кончился"
                 break
@@ -624,7 +673,7 @@ async def _enter_live(p: str, asset: str, tf: str, start: int, end: int, info: d
                       order_id=",".join(oids)[:500], note=note[:300])
     _spawn(refresh_bank(force=True))
     await notify(f"✅ {META[p]['short']} {asset.upper()}: {side} ${spent:.2f} по {price:.3f}"
-                 + (f" за {mmss(row['t_left'])} до {'открытия' if p == 'reb' else 'конца'}" if row["t_left"] else ""))
+                 + (f" за {mmss(row['t_left'])} до конца" if row["t_left"] else ""))
 
 
 # ---------------------------------------------------------------- тик ----
@@ -669,42 +718,41 @@ def tick(now: float | None = None) -> int:
                 done += _enter("imp", asset, "5m", w.start, w.end, w.slug, info, now)
             else:
                 _why_last[key] = info["why"]
-    if on("reb"):
-        hi, lo = float(_rs("reb_from")), float(_rs("reb_to"))
-        for asset in coins("reb"):
-            cur, nxt = windows.current(asset, now), windows.upcoming(asset, now)
-            if cur is None or nxt is None:
-                continue
-            key = ("reb", asset, nxt.start)
-            s_left = nxt.start - now
-            if s_left > hi + 1e-9 or _check_done(key):
-                continue
-            if s_left < lo - 1e-9:
-                _passed(key)
-                continue
-            ok, info = eval_reb(cur, nxt, now)
-            if ok:
-                done += _enter("reb", asset, "5m", nxt.start, nxt.end, nxt.slug, info, now)
-            else:
-                _why_last[key] = info["why"]
-    if on("f4"):
-        first = max((sec for sec, _pct in runtime_state.tiers()), default=0)
-        lo = float(_rs("f4_min_left"))
-        for asset in coins("f4"):
-            w = windows.current4(asset, now)
+    if on("ethv"):
+        hi, lo = float(_rs("ethv_from")), float(_rs("ethv_to"))
+        for asset in coins("ethv"):
+            w = windows.current(asset, now)
             if w is None:
                 continue
-            key = ("f4", asset, w.start)
+            key = ("ethv", asset, w.start)
             t_left = w.end - now
-            if t_left > first + 1e-9 or _check_done(key):
+            if t_left > hi + 1e-9 or _check_done(key):
                 continue
             if t_left < lo - 1e-9:
                 _passed(key)
                 continue
-            ok, info = eval_f4(w, now)
+            ok, info = eval_ethv(w, now)
             if ok:
-                done += _enter("f4", asset, "4h", w.start, w.end, w.slug, info, now)
+                done += _enter("ethv", asset, "5m", w.start, w.end, w.slug, info, now)
             else:
+                _why_last[key] = info["why"]
+    if on("ethc"):
+        hi, lo = float(_rs("ethc_from")), float(_rs("ethc_to"))
+        for asset in coins("ethc"):
+            w = windows.current(asset, now)
+            if w is None:
+                continue
+            key = ("ethc", asset, w.start)
+            t_left = w.end - now
+            if t_left > hi + 5 + 1e-9 or _check_done(key):
+                continue
+            if t_left < lo - 1e-9:
+                _passed(key)
+                continue
+            ok, info = eval_ethc(w, now, track_only=t_left > hi + 1e-9)   # чуть до участка — только запомнить отрыв
+            if ok:
+                done += _enter("ethc", asset, "5m", w.start, w.end, w.slug, info, now)
+            elif t_left <= hi + 1e-9:
                 _why_last[key] = info["why"]
     if len(_done) > 20000:
         for k in sorted(_done, key=lambda k: k[2])[:10000]:

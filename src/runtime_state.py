@@ -2,8 +2,9 @@
 Настройки, которые меняются кнопками в Telegram: стартовые значения — из config (переменные окружения), дальше —
 в базе (bot_settings) и переживают рестарт, если база на постоянном томе.
 
-Стратегии — по префиксу: safe (🛡 Сейф 5m), imp (⚡ Импульс 5m), reb (↩️ Откат 5m), f4 (🕓 Фаворит 4h), lock (🔒 Замок
-5m), follow (👣 След). У каждой: вкл/выкл (_on),
+Стратегии — по префиксу: safe (🛡 Сейф 5m), imp (⚡ Импульс 5m), lock (🔒 Замок 5m), follow (👣 След), ethv (🎯 Недооценка
+ETH), ethc (🏃 Погоня ETH). ↩️ Откат (reb) и 🕓 Фаворит 4h (f4) убраны: их старые настройки в базе просто не читаются.
+У каждой: вкл/выкл (_on),
 🔴 реально (_live, иначе только тест), монеты (_coins), ставка: $ (_stake) или % банка (_pct, режим _mode).
 """
 from __future__ import annotations
@@ -12,7 +13,7 @@ import builtins
 from config import settings
 from src import storage
 
-STRATS = ("safe", "imp", "reb", "f4", "lock", "follow")
+STRATS = ("safe", "imp", "lock", "follow", "ethv", "ethc")
 PRICE_LIMITS = (0.05, 0.99)
 STAKE_LIMITS = (1.0, 1000.0)
 PCT_LIMITS = (0.1, 100.0)
@@ -30,10 +31,10 @@ def _coins_csv(v) -> str:
     return ",".join(sorted(dict.fromkeys(ok), key=lambda a: settings.ASSETS.index(a)))
 
 
-def _coins4_csv(v) -> str:
+def _eth_only(v) -> str:
+    """🎯/🏃: таблицы посчитаны по ETH — другие монеты не принимаем (пусто — стратегия ни по чему не ставит)."""
     raw = v if isinstance(v, (list, tuple, builtins.set)) else str(v or "").split(",")
-    ok = [a.strip().lower() for a in raw if a and a.strip().lower() in settings.ASSETS_4H]
-    return ",".join(sorted(dict.fromkeys(ok), key=lambda a: settings.ASSETS_4H.index(a)))
+    return "eth" if any(a and a.strip().lower() == "eth" for a in raw) else ""
 
 
 def _price(v) -> float:
@@ -79,29 +80,6 @@ def _hedge_mode(v) -> str:
         if s in words:
             return mode
     raise ValueError(f"режим хеджа: {v}")
-
-
-def parse_tiers(v) -> list[tuple[int, float]]:
-    """«40:1.0,20:0.5,10:0.35» → [(2400, 1.0), (1200, 0.5), (600, 0.35)] (секунды до конца, отрыв %), по убыванию
-    времени. Ни одной годной ступени — ValueError."""
-    out = {}
-    for part in str(v or "").replace(";", ",").split(","):
-        if ":" not in part:
-            continue
-        a, b = part.split(":", 1)
-        try:
-            mins, pct = float(a.strip().replace(",", ".")), float(b.strip().replace(",", "."))
-        except ValueError:
-            continue
-        if 1 <= mins <= 239 and 0 < pct <= 20:
-            out[int(round(mins * 60))] = round(pct, 3)
-    if not out:
-        raise ValueError("нужны ступени «минут:отрыв%», например «40:1.0, 20:0.5, 10:0.35»")
-    return sorted(out.items(), key=lambda kv: -kv[0])
-
-
-def _tiers_csv(v) -> str:
-    return ",".join(f"{sec / 60:g}:{pct:g}" for sec, pct in parse_tiers(v))
 
 
 def parse_zrules(v) -> list[tuple[int, float]]:
@@ -153,18 +131,6 @@ _DEFAULTS = {
     "imp_pmax": _price(max(settings.IMP_MIN_PRICE, settings.IMP_MAX_PRICE)),
     "imp_atr": _nonneg(settings.IMP_MIN_ATR),
     "imp_mom": _nonneg(settings.IMP_MOM_PCT),
-    **_strat_defaults("reb", settings.REB_ON, settings.REB_LIVE, settings.REB_COINS, settings.REB_STAKE_USDC,
-                      settings.REB_STAKE_PCT),
-    "reb_up": _nonneg(settings.REB_MIN_UP_PCT),
-    "reb_from": _sec(10, 295)(max(settings.REB_FROM_SEC, settings.REB_TO_SEC)),
-    "reb_to": _sec(5, 290)(min(settings.REB_FROM_SEC, settings.REB_TO_SEC)),
-    "reb_pmax": _price(settings.REB_MAX_PRICE),
-    **_strat_defaults("f4", settings.F4_ON, settings.F4_LIVE, settings.F4_COINS, settings.F4_STAKE_USDC,
-                      settings.F4_STAKE_PCT, coins_fn=_coins4_csv),
-    "f4_tiers": _tiers_csv(settings.F4_TIERS),
-    "f4_pmin": _price(min(settings.F4_MIN_PRICE, settings.F4_MAX_PRICE)),
-    "f4_pmax": _price(max(settings.F4_MIN_PRICE, settings.F4_MAX_PRICE)),
-    "f4_min_left": _sec(0, 3600)(settings.F4_MIN_LEFT_SEC),
     **_strat_defaults("lock", settings.LOCK_ON, settings.LOCK_LIVE, settings.LOCK_COINS, settings.LOCK_STAKE_USDC,
                       settings.LOCK_STAKE_PCT),
     "lock_from": _sec(3, 60)(max(settings.LOCK_FROM_SEC, settings.LOCK_TO_SEC)),
@@ -193,6 +159,20 @@ _DEFAULTS = {
     "follow_hedge": _hedge_mode(settings.FOLLOW_HEDGE),
     "follow_hedge_z": _range(0.1, 3)(settings.FOLLOW_HEDGE_Z),
     "follow_hedge_max": _range(0.01, 0.5)(settings.FOLLOW_HEDGE_MAX_PRICE),
+    **_strat_defaults("ethv", settings.ETHV_ON, settings.ETHV_LIVE, "eth", settings.ETHV_STAKE_USDC,
+                      settings.ETHV_STAKE_PCT),
+    "ethv_from": _sec(7, 60)(max(settings.ETHV_FROM_SEC, settings.ETHV_TO_SEC)),
+    "ethv_to": _sec(6, 59)(min(settings.ETHV_FROM_SEC, settings.ETHV_TO_SEC)),
+    "ethv_pmin": _price(min(settings.ETHV_MIN_PRICE, settings.ETHV_MAX_PRICE)),
+    "ethv_pmax": _price(max(settings.ETHV_MIN_PRICE, settings.ETHV_MAX_PRICE)),
+    "ethv_edge": _range(0.01, 0.5)(settings.ETHV_EDGE),
+    **_strat_defaults("ethc", settings.ETHC_ON, settings.ETHC_LIVE, "eth", settings.ETHC_STAKE_USDC,
+                      settings.ETHC_STAKE_PCT),
+    "ethc_from": _sec(31, 120)(max(settings.ETHC_FROM_SEC, settings.ETHC_TO_SEC)),
+    "ethc_to": _sec(30, 119)(min(settings.ETHC_FROM_SEC, settings.ETHC_TO_SEC)),
+    "ethc_pmax": _price(settings.ETHC_MAX_PRICE),
+    "ethc_cross": _range(0.01, 0.4)(settings.ETHC_CROSS_PCT),
+    "ethc_lag": _range(0.02, 0.5)(settings.ETHC_LAG),
     "last_report_day": 0,
 }
 
@@ -202,8 +182,6 @@ _CASTERS = {
     "safe_pmax": _price, "safe_fast": _bool, "safe_tries": _sec(1, 10),
     "imp_from": _sec(10, 295), "imp_to": _sec(5, 290), "imp_pmin": _price, "imp_pmax": _price,
     "imp_atr": _nonneg, "imp_mom": _nonneg,
-    "reb_up": _nonneg, "reb_from": _sec(10, 295), "reb_to": _sec(5, 290), "reb_pmax": _price,
-    "f4_tiers": _tiers_csv, "f4_pmin": _price, "f4_pmax": _price, "f4_min_left": _sec(0, 3600),
     "lock_from": _sec(3, 60), "lock_to": _sec(2, 59), "lock_pmin": _price, "lock_pmax": _price, "lock_gap": _nonneg,
     "lock_tries": _sec(1, 5),
     "follow_from": _sec(3, 300), "follow_to": _sec(1, 299), "follow_pmin": _price, "follow_pmax": _price,
@@ -211,10 +189,14 @@ _CASTERS = {
     "follow_split": _bool, "follow_split_from": _sec(0, 300), "follow_split_first": _range(5, 95),
     "follow_split_wait": _range(1, 30), "follow_hedge": _hedge_mode, "follow_hedge_z": _range(0.1, 3),
     "follow_hedge_max": _range(0.01, 0.5), "follow_skip_from": _sec(0, 300), "follow_skip_to": _sec(0, 300),
+    "ethv_from": _sec(7, 60), "ethv_to": _sec(6, 59), "ethv_pmin": _price, "ethv_pmax": _price,
+    "ethv_edge": _range(0.01, 0.5),
+    "ethc_from": _sec(31, 120), "ethc_to": _sec(30, 119), "ethc_pmax": _price, "ethc_cross": _range(0.01, 0.4),
+    "ethc_lag": _range(0.02, 0.5),
 }
 for _p in STRATS:
     _CASTERS.update({f"{_p}_on": _bool, f"{_p}_live": _bool, f"{_p}_stake": _stake, f"{_p}_mode": _mode,
-                     f"{_p}_pct": _pct, f"{_p}_coins": _coins4_csv if _p == "f4" else _coins_csv})
+                     f"{_p}_pct": _pct, f"{_p}_coins": _eth_only if _p in ("ethv", "ethc") else _coins_csv})
 
 _state: dict = dict(_DEFAULTS)
 
@@ -251,10 +233,6 @@ def toggle_coin(p: str, asset: str) -> bool:
     new = cur + [asset] if on else [a for a in cur if a != asset]
     set(f"{p}_coins", new)
     return asset in coins(p)
-
-
-def tiers() -> list[tuple[int, float]]:
-    return parse_tiers(_state.get("f4_tiers"))
 
 
 def zrules() -> list[tuple[int, float]]:

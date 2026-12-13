@@ -2,10 +2,13 @@
 Телеграм: кнопочное меню бота стратегий и уведомления.
 
 /menu — главный экран: режим, по каждой стратегии — вкл/выкл, 🧪/🔴, монеты, ставка, итог за сегодня.
-  🛡 Сейф / ⚡ Импульс / ↩️ Откат / 🕓 Фаворит 4h / 🔒 Замок / 👣 След — экран стратегии: вкл/выкл, 🧪 тест / 🔴 реально (с подтверждением),
+  🛡 Сейф / ⚡ Импульс / 🔒 Замок / 👣 След / 🎯 Недооценка ETH / 🏃 Погоня ETH — экран стратегии: вкл/выкл,
+     🧪 тест / 🔴 реально (с подтверждением),
      монеты (нажатие — вкл/выкл), ставка ($ или % банка), параметры правила (✏️ — своё значение сообщением),
      итоги, почему не было ставок.
   📊 Статистика · 📤 Файлы (ставки, окна 5m с путём и стаканом до открытия, окна 4h) · ⚙️ Общие (стоп, банк)
+  🔎 Боты на GitHub — поиск чужих ботов Up/Down по коду (токен GitHub: переменная GITHUB_TOKEN или сообщением —
+     такое сообщение бот сразу удаляет), итог — zip сюда.
   🔴 Включить LIVE (с подтверждением) / 🧪 Выключить LIVE.
 Управлять может только чат из TELEGRAM_CHAT_ID. Изменения хранятся в базе.
 """
@@ -26,8 +29,8 @@ _app: Application | None = None
 TG_TEXT_LIMIT = 4096
 _await: dict = {"kind": None}
 BACK = Btn("◀️ Назад", callback_data="m")
-STAKE_PRESETS = {"imp": (3, 5, 10, 20), "reb": (2, 3, 5, 10), "f4": (5, 10, 20, 50), "lock": (5, 10, 20, 50),
-                 "follow": (5, 10, 20, 50), "safe": (5, 10, 20, 50)}
+STAKE_PRESETS = {"imp": (3, 5, 10, 20), "lock": (5, 10, 20, 50), "follow": (5, 10, 20, 50), "safe": (5, 10, 20, 50),
+                 "ethv": (5, 10, 20), "ethc": (5, 10, 20)}
 PCT_PRESETS = {"safe": (10, 20)}             # кнопки «% банка» (у остальных — только ✏️)
 STOP_PRESETS = (0, 25, 50, 100)
 
@@ -41,16 +44,18 @@ BACKTEST = {
             "ETH; у ETH раньше 15 с до конца был проигрыш. Один проигрыш по 0.97 съедает ~36 выигрышей. Сигналов в последние "
             "недели меньше (~1–2 в день). В стакане BTC по лучшей цене обычно ~$1 200, ETH — ~$140: выше ставку на ETH не "
             "поднимать.",
+    "ethv": "Разбор 13.12. Архив 20.10–12.12, таблица «как часто лидер реально выигрывал» строилась на одной половине и "
+            "проверялась на другой: ~15 ставок в день, выигрыш 86% при средней цене 0.83, +3.2% на ставку; по неделям — "
+            "6 из 8 в плюсе, 2 около нуля. Вход на 2 с позже — +2.4%, на 4 с — ноль (скорость решает). На других монетах "
+            "то же правило около нуля или в минусе (XRP, BNB, DOGE — минус) — поэтому только ETH, и плюс на ETH тоже может "
+            "оказаться случайностью. Не «без проигрышей»: проигрывает ~1 из 7. Стакан ETH тонкий — ставка до $20–50. "
+            "Сейчас только тест: смотрим, повторится ли вживую.",
+    "ethc": "Идея открытого бота doge-8 («Prob Chase»), проверена на нашем архиве ETH: ~2 ставки в день, выигрыш 60% "
+            "при цене 0.56, +12% на ставку, вход на 2 с позже — тоже +12%. Но ставок мало, разброс огромный — пока это "
+            "гипотеза, а не доказанный плюс. Проигрывает 4 из 10. Только тест.",
     "imp": "Архив 20.10–09.12 (50 дней): BTC 175 ставок +11.1% на ставку, ETH 151 +6.0%, BNB 113 +8.3%, HYPE 116 "
            "+12.2% (обе половины периода в плюсе); SOL +1.7%, XRP −3%, DOGE −2.6% — выключены. Выигрывает ~72% при "
            "средней цене 0.67. С проскальзыванием 1¢ — около +7.7%.",
-    "reb": "Архив 20.10–09.12 при покупке по 0.52 (порог +0.3%): BTC ~10 входов в день, DOWN 58.7% (+10.6% на ставку), "
-           "ETH 11.6/день 60.7% (+16.3%), BNB 7.4/день 56.4% (+7.9%), DOGE 13.2/день 55.3% (+5.8%); SOL, XRP, HYPE — "
-           "+2…+4%. Цена важна: по 0.53 — на ~2 п.п. хуже, по 0.55 — на ~6. Какая цена бывает до открытия, бот пишет "
-           "в окна (pre) — смотри в тесте.",
-    "f4": "Отчёт сканера (31 день, 1288 рынков 4h): за 40 мин при отрыве ≥1.0% выигрывает ведущая сторона в 99.2%, за "
-          "20 мин ≥0.5% — 99.1%, за 10 мин ≥0.35% — 99.5%. При цене 0.97 это ~+2% на ставку (как у Valet17). "
-          "Цен 4h в архиве нет — бот пишет путь 4h, смотри в тесте.",
     "lock": "Как hanbaoji888 (его сторона = лидер по формуле Polymarket в 97–98% сделок). Архив 20.10–09.12, BTC+ETH, "
             "за 15–6 с, ask 0.95–0.98: 655 ставок (13 в день), проиграно 10 (1 из 66), +1.28% на ставку, обе половины "
             "периода в плюсе (входы по 0.99 — 1% от всех и почти без выгоды); BTC +1.6%, ETH +0.9%, SOL +1.5%; XRP, BNB, DOGE, HYPE — в минусе. Главное — скорость: "
@@ -88,7 +93,7 @@ def _same(a: float, b: float) -> bool:
 
 
 def _assets(p: str) -> list[str]:
-    return settings.ASSETS_4H if p == "f4" else settings.ASSETS
+    return ["eth"] if p in ("ethv", "ethc") else settings.ASSETS
 
 
 # ------------------------------------------------------------ главное ----
@@ -136,6 +141,7 @@ def main_markup() -> InlineKeyboardMarkup:
         tuple(strat[:2]), tuple(strat[2:4]), tuple(strat[4:]),
         (Btn("📊 Статистика", callback_data="st"), Btn("📤 Файлы", callback_data="fx"),
          Btn("⚙️ Общие", callback_data="g")),
+        (Btn("🔎 Боты на GitHub", callback_data="gh"),),
         (live_btn,),
         (Btn("🔄 Обновить", callback_data="m"),),
     )
@@ -159,8 +165,8 @@ def confirm_live_text() -> str:
 
 PARAMS = {
     "imp": (("win", "⏱ Окно"), ("price", "💲 Цена"), ("atr", "📏 ATR"), ("mom", "🚀 Ход")),
-    "reb": (("win", "⏱ Окно"), ("up", "📈 Порог %"), ("pmax", "💲 Цена ≤")),
-    "f4": (("tiers", "📶 Ступени"), ("price", "💲 Цена"), ("minleft", "⏱ Не позже")),
+    "ethv": (("win", "⏱ Окно"), ("price", "💲 Цена"), ("edge", "📏 Перекос")),
+    "ethc": (("win", "⏱ Окно"), ("pmax", "💲 Цена до"), ("cross", "📏 Отрыв %"), ("lag", "📉 Отставание")),
     "lock": (("win", "⏱ Окно"), ("price", "💲 Цена"), ("gap", "📏 Зазор"), ("tries", "🔁 Попытки")),
     "safe": (("rules", "📶 Пороги Z"), ("price", "💲 Цена"), ("long", "📏 Раньше 15 с"), ("tries", "🔁 Ордеров"),
              ("fast", "⚡ Биржи")),
@@ -173,12 +179,16 @@ PROMPTS = {
     ("imp", "price"): "✏️ Цена ведущей стороны ⚡: «0.55-0.72». На архиве выше 0.72 рынок оценивает ход честно.",
     ("imp", "atr"): "✏️ Отрыв от страйка ⚡, ATR — например «1.5» (0 — без условия).",
     ("imp", "mom"): "✏️ Ход цены за 20 с в сторону ставки ⚡, % — например «0.03» (0 — без условия).",
-    ("reb", "win"): "✏️ Участок входа ↩️ — секунд до ОТКРЫТИЯ следующего окна: «4:00-1:00» или «240-60».",
-    ("reb", "up"): "✏️ Порог ↩️: насколько текущее окно должно быть выше своего страйка, % — например «0.3».",
-    ("reb", "pmax"): "✏️ Самая высокая цена DOWN следующего окна ↩️ — например «0.52».",
-    ("f4", "tiers"): "✏️ Ступени 🕓 «минут до конца:отрыв %» через запятую — например «40:1.0, 20:0.5, 10:0.35».",
-    ("f4", "price"): "✏️ Цена ведущей стороны 🕓: «0.85-0.97».",
-    ("f4", "minleft"): "✏️ Не входить 🕓 позже, чем за … до конца: «2:00» или «120».",
+    ("ethv", "win"): "✏️ Участок входа 🎯 — секунд до конца окна: «30-6» (на архиве плюс именно здесь; раньше 30 с — "
+                     "минус).",
+    ("ethv", "price"): "✏️ Цена лидера 🎯: «0.71-0.95» (ровно 0.70 на архиве хуже).",
+    ("ethv", "edge"): "✏️ Перекос 🎯: насколько по архиву лидер выигрывает чаще, чем стоит — «0.05» (5 пунктов); «0.10» — "
+                      "ставок вдвое меньше, на архиве +5% на ставку вместо +3%.",
+    ("ethc", "win"): "✏️ Участок 🏃 — секунд до конца окна: «90-30».",
+    ("ethc", "pmax"): "✏️ Самая высокая цена стороны 🏃 — «0.65».",
+    ("ethc", "cross"): "✏️ Отрыв 🏃: какой отрыв прогноза итоговой средней от страйка должен пересечь, % — «0.053» (у "
+                       "doge-8 — $25 на BTC; меньше — ставок больше, на архиве хуже).",
+    ("ethc", "lag"): "✏️ Отставание 🏃: насколько цена стороны ниже обычной при таком отрыве — «0.10» (10 пунктов).",
     ("lock", "win"): "✏️ Участок входа 🔒 — секунд до конца окна 5m: «15-6». На архиве лучше всего 15–6 (с 18 с уже хуже).",
     ("lock", "price"): "✏️ Цена лидера 🔒: «0.95-0.98». Верхняя граница — потолок ордера (по ней подписываем заранее).",
     ("lock", "gap"): "✏️ Зазор 🔒: насколько прогноз итоговой средней должен отличаться от средней на старте, % — например "
@@ -215,6 +225,10 @@ PROMPTS = {
     ("all", "usd"): "✏️ Ставка в $ — например «5» (от 1 до 1000). Реальная — не меньше 5 акций.",
     ("all", "pct"): "✏️ Ставка в % банка — например «2» (от 0.1 до 100). Банк — баланс кошелька, а если не "
                     "читается — заданный в ⚙️ Общих; неизвестен — фиксированная $.",
+    ("gh", "token"): "✏️ Пришли токен GitHub одним сообщением (начинается с ghp_ или github_pat_). Как сделать: "
+                     "github.com → Settings → Developer settings → Personal access tokens → Tokens (classic) → Generate "
+                     "new token; галочки не ставить, срок — 7 дней. Сообщение с токеном я сразу удалю из чата, токен держу "
+                     "только в памяти до перезапуска.",
     ("g", "stop"): "✏️ Дневной стоп реальных ставок, $ — например «50» (0 — без стопа).",
     ("g", "bank"): "✏️ Банк вручную, $ — для ставок в % банка, если баланс кошелька не читается (0 — не задан).",
 }
@@ -222,14 +236,17 @@ PROMPTS = {
 
 def _current(p: str, kind: str) -> str:
     g = runtime_state.get
+    if p == "gh":
+        from src import gh_hunt
+        return f"токен {gh_hunt.token_source()}"
     return {
         ("imp", "win"): f"{S.mmss(g('imp_from'))}–{S.mmss(g('imp_to'))}",
         ("imp", "price"): f"{g('imp_pmin'):.2f}–{g('imp_pmax'):.2f}",
         ("imp", "atr"): f"{g('imp_atr'):g}", ("imp", "mom"): f"{g('imp_mom'):g}%",
-        ("reb", "win"): f"{S.mmss(g('reb_from'))}–{S.mmss(g('reb_to'))}",
-        ("reb", "up"): f"+{g('reb_up'):g}%", ("reb", "pmax"): f"{g('reb_pmax'):.2f}",
-        ("f4", "tiers"): g("f4_tiers"), ("f4", "price"): f"{g('f4_pmin'):.2f}–{g('f4_pmax'):.2f}",
-        ("f4", "minleft"): S.mmss(g("f4_min_left")),
+        ("ethv", "win"): f"{g('ethv_from')}–{g('ethv_to')} с", ("ethv", "price"): f"{g('ethv_pmin'):.2f}–{g('ethv_pmax'):.2f}",
+        ("ethv", "edge"): f"{g('ethv_edge'):.2f}",
+        ("ethc", "win"): f"{g('ethc_from')}–{g('ethc_to')} с", ("ethc", "pmax"): f"{g('ethc_pmax'):.2f}",
+        ("ethc", "cross"): f"±{g('ethc_cross'):g}%", ("ethc", "lag"): f"{g('ethc_lag'):.2f}",
         ("lock", "win"): f"{g('lock_from')}–{g('lock_to')} с", ("lock", "price"): f"{g('lock_pmin'):.2f}–{g('lock_pmax'):.2f}",
         ("lock", "gap"): f"{g('lock_gap'):g}%" if g("lock_gap") else "без условия", ("lock", "tries"): f"{g('lock_tries')}",
         ("safe", "rules"): f"{S.safe_rules_text()} ({g('safe_rules')})",
@@ -285,6 +302,11 @@ def strat_text(p: str, head: str = "") -> str:
     if p == "follow":
         from src import follow
         lines += follow.lines()
+    if p == "ethv":
+        lines.append("Только ETH: на BTC, SOL, XRP, BNB, DOGE, HYPE то же правило на архиве около нуля или в минусе.")
+    if p == "ethc":
+        lines.append("Только ETH: на BTC то же правило на архиве держалось только без задержки (вход на 2 с позже — плюс "
+                     "пропадал), другие монеты не проверял.")
     w = S.why_lines(p)
     if w:
         lines += ["Окна без ставки (с запуска, главные причины):"] + w
@@ -392,7 +414,45 @@ def apply_input(p: str, kind: str, text: str) -> str:
         rs.set(f"{p}_pct", v)
         rs.set(f"{p}_mode", "pct")
         return f"✅ Ставка {S.META[p]['short']}: {S.stake_text(p)}."
-    if kind == "win" and p in ("imp", "reb"):
+    if kind == "win" and p in ("ethv", "ethc"):
+        secs = parse_secs(text)
+        if len(secs) != 2:
+            raise ValueError("нужно два числа секунд — например «30-6»")
+        hi, lo = max(secs), min(secs)
+        lim = (6, 60) if p == "ethv" else (30, 120)
+        if not (lim[0] <= lo < hi <= lim[1]):
+            raise ValueError(f"секунды от {lim[0]} до {lim[1]}")
+        rs.set(f"{p}_from", hi)
+        rs.set(f"{p}_to", lo)
+        return f"✅ Участок {S.META[p]['short']}: {hi}–{lo} с до конца."
+    if p == "ethv" and kind == "edge":
+        v = parse_number(text.replace("%", ""), 0, 50, allow_off=False)
+        v = v / 100 if v >= 1 else v
+        if not 0.01 <= v <= 0.5:
+            raise ValueError("от 0.01 до 0.5")
+        rs.set("ethv_edge", v)
+        return f"✅ Перекос 🎯: ≥{rs.get('ethv_edge'):.2f}."
+    if p == "ethc" and kind == "pmax":
+        v = parse_number(text, 0, 99, allow_off=False)
+        v = v / 100 if v > 1 else v
+        if not 0.1 <= v <= 0.95:
+            raise ValueError("цена от 0.10 до 0.95")
+        rs.set("ethc_pmax", v)
+        return f"✅ Цена 🏃: не дороже {rs.get('ethc_pmax'):.2f}."
+    if p == "ethc" and kind == "cross":
+        v = parse_number(text.replace("%", "").replace("±", ""), 0, 1, allow_off=False)
+        if not 0.01 <= v <= 0.4:
+            raise ValueError("от 0.01 до 0.4 %")
+        rs.set("ethc_cross", v)
+        return f"✅ Отрыв 🏃: ±{rs.get('ethc_cross'):g}%."
+    if p == "ethc" and kind == "lag":
+        v = parse_number(text, 0, 50, allow_off=False)
+        v = v / 100 if v >= 1 else v
+        if not 0.02 <= v <= 0.5:
+            raise ValueError("от 0.02 до 0.5")
+        rs.set("ethc_lag", v)
+        return f"✅ Отставание 🏃: ≥{rs.get('ethc_lag'):.2f}."
+    if kind == "win" and p == "imp":
         secs = parse_secs(text)
         if len(secs) != 2:
             raise ValueError("нужно два времени — например «3:40-1:00»")
@@ -529,7 +589,7 @@ def apply_input(p: str, kind: str, text: str) -> str:
         v = parse_number(text, 1, 5, allow_off=False)
         rs.set("lock_tries", int(v))
         return f"✅ Попыток 🔒 за окно: {rs.get('lock_tries')}."
-    if kind == "price" and p in ("imp", "f4", "lock", "follow", "safe"):
+    if kind == "price" and p in ("imp", "lock", "follow", "safe", "ethv"):
         a, b = parse_range(text, *rs.PRICE_LIMITS)
         rs.set(f"{p}_pmin", a)
         rs.set(f"{p}_pmax", b)
@@ -540,25 +600,6 @@ def apply_input(p: str, kind: str, text: str) -> str:
     if p == "imp" and kind == "mom":
         rs.set("imp_mom", parse_number(text.replace("%", ""), 0, 5))
         return f"✅ Ход ⚡: ≥{rs.get('imp_mom'):g}% за 20 с."
-    if p == "reb" and kind == "up":
-        rs.set("reb_up", parse_number(text.replace("%", "").replace("+", ""), 0, 5))
-        return f"✅ Порог ↩️: текущее окно ≥+{rs.get('reb_up'):g}%."
-    if p == "reb" and kind == "pmax":
-        v = parse_number(text, 0, 99, allow_off=False)
-        v = v / 100 if v > 1 else v
-        if not 0.3 <= v <= 0.9:
-            raise ValueError("цена от 0.30 до 0.90")
-        rs.set("reb_pmax", v)
-        return f"✅ Цена ↩️: DOWN не дороже {v:.2f}."
-    if p == "f4" and kind == "tiers":
-        rs.set("f4_tiers", text)
-        return f"✅ Ступени 🕓: {rs.get('f4_tiers')}."
-    if p == "f4" and kind == "minleft":
-        secs = parse_secs(text)
-        if len(secs) != 1 or not 0 <= secs[0] <= 3600:
-            raise ValueError("одно время до 60:00 — например «2:00»")
-        rs.set("f4_min_left", secs[0])
-        return f"✅ 🕓 не позже {S.mmss(secs[0])} до конца."
     if p == "g" and kind == "stop":
         rs.set("stop", parse_number(text.replace("$", ""), 0, 100000))
         return "✅ Дневной стоп: " + (f"−${rs.get('stop'):g}." if rs.get("stop") else "выключен.")
@@ -574,14 +615,58 @@ def prompt_text(p: str, kind: str, head: str = "") -> str:
 
 
 def _back_for(p: str) -> str:
-    return "g" if p == "g" else f"s:{p}"
+    return p if p in ("g", "gh") else f"s:{p}"
 
 
-def handle_text(text: str) -> tuple[str, InlineKeyboardMarkup]:
+def gh_text(head: str = "") -> str:
+    from src import gh_hunt
+    lines = ([head, ""] if head else []) + [
+        "🔎 Боты на GitHub",
+        "Ищу чужих ботов для рынков Up/Down по коду (`updown-5m`, поток Chainlink Polymarket, ордера CLOB и т.п.) — "
+        "так находятся и спрятанные репозитории без README. Итог — zip со списком: перешли его Claude, он скачает "
+        "репозитории, проверит на подвох и прогонит их правила по нашим архивам. Только чтение, ~15–30 минут.",
+        f"Токен GitHub: {gh_hunt.token_source()}",
+    ]
+    st = gh_hunt.status_text()
+    if st:
+        lines.append(st)
+    return "\n".join(lines)
+
+
+def gh_markup() -> InlineKeyboardMarkup:
+    from src import gh_hunt
+    rows = []
+    if not gh_hunt.running():
+        if gh_hunt.token():
+            rows.append((Btn("▶️ Начать поиск", callback_data="ghs"),))
+        rows.append((Btn("✏️ Ввести токен" if not gh_hunt.token() else "✏️ Другой токен", callback_data="in:gh:token"),))
+    rows.append((Btn("🔄 Обновить", callback_data="gh"), BACK))
+    return _menu(*rows)
+
+
+def handle_text(text: str, deleted: bool | None = None) -> tuple[str, InlineKeyboardMarkup]:
+    """Ответ на сообщение. Токен GitHub принимается в любой момент (не только после «✏️ Ввести токен»);
+    deleted — удалось ли уже удалить сообщение с ним из чата (None — не пробовали)."""
+    from src import gh_hunt
+    tok = gh_hunt.find_token(text)
+    if tok:
+        _await["kind"] = None
+        gh_hunt.set_token(tok)
+        head = ("✅ Токен GitHub принят, держу только в памяти до перезапуска. "
+                + ("Сообщение с ним удалил из чата. " if deleted else
+                   "⚠️ Сообщение с токеном удалить не смог — удали его сам. " if deleted is False else ""))
+        try:
+            head += gh_hunt.start()
+        except RuntimeError:                       # нет цикла asyncio (так бывает только в тестах)
+            head += "Нажми «▶️ Начать поиск»."
+        return gh_text(head), gh_markup()
     kind = _await.get("kind")
     if not kind:
         return main_text(), main_markup()
     p, k = kind
+    if p == "gh":
+        return (prompt_text(p, k, "⚠️ Не похоже на токен GitHub (ghp_… или github_pat_…). Попробуй ещё раз или "
+                                  "нажми «Отмена»."), _menu((Btn("❌ Отмена", callback_data="gh"),)))
     try:
         head = apply_input(p, k, text)
     except ValueError as exc:
@@ -674,7 +759,7 @@ def _float(s: str) -> float | None:
 async def handle(data: str) -> tuple[str, InlineKeyboardMarkup]:
     parts = data.split(":")
     cmd = parts[0]
-    if cmd == "in" and len(parts) == 3 and (parts[1] in S.META or parts[1] == "g"):
+    if cmd == "in" and len(parts) == 3 and (parts[1] in S.META or parts[1] in ("g", "gh")):
         p, kind = parts[1], parts[2]
         if (p, kind) in PROMPTS or (p in S.META and kind in ("usd", "pct")):
             _await["kind"] = (p, kind)
@@ -715,6 +800,11 @@ async def handle(data: str) -> tuple[str, InlineKeyboardMarkup]:
         return strat_text(p, head), strat_markup(p)
     if cmd == "st":
         return stats_text(), _menu((Btn("🔄 Обновить", callback_data="st"), BACK))
+    if cmd == "gh":
+        return gh_text(), gh_markup()
+    if cmd == "ghs":
+        from src import gh_hunt
+        return gh_text(gh_hunt.start() if gh_hunt.token() else "❌ Сначала введи токен."), gh_markup()
     if cmd == "fx":
         from src import reporting
         n = await reporting.send_all()
@@ -774,8 +864,18 @@ async def _cmd_stats(update: Update, context: ContextTypes.DEFAULT_TYPE):
 async def _on_text(update: Update, context: ContextTypes.DEFAULT_TYPE):
     if not _is_owner(update) or update.message is None:
         return
-    text, markup = handle_text(update.message.text or "")
-    await update.message.reply_text(_fit(text), reply_markup=markup)
+    from src import gh_hunt
+    raw = update.message.text or ""
+    deleted = None
+    if gh_hunt.find_token(raw):                 # токен GitHub в чате не оставляем: сначала удаляем сообщение
+        try:
+            await update.message.delete()
+            deleted = True
+        except Exception as exc:  # noqa: BLE001
+            deleted = False
+            log.warning("не удалось удалить сообщение с токеном: %s", type(exc).__name__)
+    text, markup = handle_text(raw, deleted)
+    await context.bot.send_message(chat_id=update.effective_chat.id, text=_fit(text), reply_markup=markup)
 
 
 async def _on_callback(update: Update, context: ContextTypes.DEFAULT_TYPE):
