@@ -1,14 +1,15 @@
 """
 Конфигурация бота стратегий. Все настройки — из переменных окружения; ключи не хардкодим.
 
-Бот торгует шесть стратегий на рынках Up/Down Polymarket (разобраны по кошелькам из сканера и проверены на
-архиве 20.10–12.12):
+Бот торгует стратегии на рынках Up/Down Polymarket (разобраны по кошелькам из сканера и проверены на архиве
+20.10–12.12):
   🛡 Сейф 5m         — лидер по формуле Polymarket, когда запас до переворота огромный (Z по времени до конца);
   ⚡ Импульс 5m      — сильный ход цены при ещё дешёвой ведущей стороне (0.55–0.72) — покупаем её;
-  ↩️ Откат 5m        — после ралли (два окна вверх, рост продолжается) — DOWN на следующее окно до его открытия;
-  🕓 Фаворит 4h      — за 40–5 мин до конца 4-часового окна сторона далеко от страйка — покупаем по ≤0.97;
   🔒 Замок 5m        — за 15–6 с до конца исход почти заперт средней ценой (формула Polymarket) — лидер по ≤0.98;
-  👣 След 5m/15m     — сделка «почерка» кошелька hanbaoji888 в потоке рынка — та же сторона по ≤0.99.
+  👣 След 5m/15m     — сделка «почерка» кошелька hanbaoji888 в потоке рынка — та же сторона по ≤0.99;
+  🎯 Недооценка ETH  — за 30–6 с до конца лидер ETH стоит 0.71–0.95, а по архиву выигрывает чаще (тест);
+  🏃 Погоня ETH      — за 90–30 с прогноз ETH пересёк ±0.053% от страйка, рынок дешевле обычного (тест).
+↩️ Откат 5m и 🕓 Фаворит 4h убраны (12.12): старые их ставки остаются в истории и файлах.
 Всё ниже — только стартовые значения: дальше настройки меняются кнопками в Telegram и хранятся в базе.
 """
 import os
@@ -65,29 +66,6 @@ class Settings:
     IMP_MOM_SEC: int = _get_int("IMP_MOM_SEC", 20)
     IMP_STAKE_USDC: float = _get_float("IMP_STAKE_USDC", 5.0)
     IMP_STAKE_PCT: float = _get_float("IMP_STAKE_PCT", 0.0)   # > 0 — ставка в % банка
-
-    # --- ↩️ Откат после ралли 5m (пре-опен) ---
-    REB_ON: bool = _get_bool("REB_ON", True)
-    REB_LIVE: bool = _get_bool("REB_LIVE", False)
-    REB_COINS: str = os.getenv("REB_COINS", "btc,eth,bnb,doge")
-    REB_MIN_UP_PCT: float = _get_float("REB_MIN_UP_PCT", 0.3)  # текущее окно выше своего страйка не меньше, %
-    REB_FROM_SEC: int = _get_int("REB_FROM_SEC", 240)          # секунд до открытия следующего окна: с …
-    REB_TO_SEC: int = _get_int("REB_TO_SEC", 60)               # … до
-    REB_MAX_PRICE: float = _get_float("REB_MAX_PRICE", 0.52)
-    REB_STAKE_USDC: float = _get_float("REB_STAKE_USDC", 3.0)
-    REB_STAKE_PCT: float = _get_float("REB_STAKE_PCT", 0.0)
-
-    # --- 🕓 Фаворит 4h ---
-    F4_ON: bool = _get_bool("F4_ON", True)
-    F4_LIVE: bool = _get_bool("F4_LIVE", False)
-    F4_COINS: str = os.getenv("F4_COINS", "btc,eth,sol,xrp")
-    # Ступени «минут до конца : отрыв от страйка, %» — подходит любая
-    F4_TIERS: str = os.getenv("F4_TIERS", "40:1.0,20:0.5,10:0.35")
-    F4_MIN_LEFT_SEC: int = _get_int("F4_MIN_LEFT_SEC", 120)    # позже не входим
-    F4_MIN_PRICE: float = _get_float("F4_MIN_PRICE", 0.85)
-    F4_MAX_PRICE: float = _get_float("F4_MAX_PRICE", 0.97)
-    F4_STAKE_USDC: float = _get_float("F4_STAKE_USDC", 10.0)
-    F4_STAKE_PCT: float = _get_float("F4_STAKE_PCT", 0.0)
 
     # --- 🔒 Замок 5m (как кошелёк hanbaoji888): последние секунды окна, исход уже почти «заперт» средней ценой ---
     # Polymarket решает 5m так: средняя Chainlink за последние 60 с окна против средней за 60 с до старта. За
@@ -195,6 +173,40 @@ class Settings:
     SAFE_PRESIGN: bool = _get_bool("SAFE_PRESIGN", True)       # подписывать ордера заранее (как у 🔒)
     SAFE_PRESIGN_LEAD_SEC: int = _get_int("SAFE_PRESIGN_LEAD_SEC", 10)
     SAFE_WARM_EVERY_SEC: int = _get_int("SAFE_WARM_EVERY_SEC", 20)  # на участке — держать соединение с биржей тёплым
+
+    # --- 🎯 Недооценка ETH 5m (разбор 13.12, только тест) ---
+    # За ETHV_FROM_SEC–ETHV_TO_SEC до конца лидер ETH (по формуле Polymarket) стоит ETHV_MIN–ETHV_MAX_PRICE, а по
+    # архиву при таком запасе Z и времени до конца он выигрывает чаще, чем стоит, на ≥ ETHV_EDGE. Таблица «как часто
+    # лидер реально выигрывал» — src/eth_tables.py (весь архив ETH 20.10–12.12). Архив, проверка вне выборки: ~15
+    # ставок в день, выигрыш 86% при цене 0.83, +3.2% на ставку; вход на 2 с позже — +2.4%, на 4 с — ноль. На других
+    # монетах то же правило около нуля или в минусе — поэтому только ETH.
+    ETHV_ON: bool = _get_bool("ETHV_ON", True)
+    ETHV_LIVE: bool = _get_bool("ETHV_LIVE", False)
+    ETHV_FROM_SEC: int = _get_int("ETHV_FROM_SEC", 30)
+    ETHV_TO_SEC: int = _get_int("ETHV_TO_SEC", 6)
+    ETHV_MIN_PRICE: float = _get_float("ETHV_MIN_PRICE", 0.71)   # ровно 0.70 в разбор не входило (на архиве хуже)
+    ETHV_MAX_PRICE: float = _get_float("ETHV_MAX_PRICE", 0.95)
+    ETHV_EDGE: float = _get_float("ETHV_EDGE", 0.05)
+    ETHV_STAKE_USDC: float = _get_float("ETHV_STAKE_USDC", 5.0)
+    ETHV_STAKE_PCT: float = _get_float("ETHV_STAKE_PCT", 0.0)
+
+    # --- 🏃 Погоня ETH 5m (идея открытого бота doge-8 «Prob Chase», только тест) ---
+    # За ETHC_FROM_SEC–ETHC_TO_SEC до конца прогноз итоговой средней ETH пересёк ±ETHC_CROSS_PCT % от страйка, а
+    # цена этой стороны ≤ ETHC_MAX_PRICE и ниже её «обычной» цены при таком отрыве и времени (медиана по архиву) на
+    # ≥ ETHC_LAG. Архив, вне выборки: ~2 ставки в день, выигрыш 60% при цене 0.56, +12% на ставку (и с задержкой 2 с),
+    # но ставок мало — пока это только гипотеза.
+    ETHC_ON: bool = _get_bool("ETHC_ON", True)
+    ETHC_LIVE: bool = _get_bool("ETHC_LIVE", False)
+    ETHC_FROM_SEC: int = _get_int("ETHC_FROM_SEC", 90)
+    ETHC_TO_SEC: int = _get_int("ETHC_TO_SEC", 30)
+    ETHC_CROSS_PCT: float = _get_float("ETHC_CROSS_PCT", 0.053)
+    ETHC_LAG: float = _get_float("ETHC_LAG", 0.10)
+    ETHC_MAX_PRICE: float = _get_float("ETHC_MAX_PRICE", 0.65)
+    ETHC_STAKE_USDC: float = _get_float("ETHC_STAKE_USDC", 5.0)
+    ETHC_STAKE_PCT: float = _get_float("ETHC_STAKE_PCT", 0.0)
+
+    # --- 🔎 Поиск чужих ботов на GitHub (кнопка в «📤 Файлы»). Токен — classic, без галочек; можно и прислать боту ---
+    GITHUB_TOKEN: str = os.getenv("GITHUB_TOKEN", "")
 
     # --- 🔁 Запись (архив для разбора): путь 5m всех монет, стакан следующего окна до открытия, путь 4h ---
     REC_FROM_SEC: int = _get_int("REC_FROM_SEC", 270)
