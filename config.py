@@ -74,7 +74,7 @@ class Settings:
     # только отправка.
     LOCK_ON: bool = _get_bool("LOCK_ON", True)
     LOCK_LIVE: bool = _get_bool("LOCK_LIVE", False)
-    LOCK_COINS: str = os.getenv("LOCK_COINS", "btc,eth")
+    LOCK_COINS: str = os.getenv("LOCK_COINS", "btc")       # ETH с чистыми ценами архива: 373 ставки, 12 проигрышей, −0.1%
     LOCK_FROM_SEC: int = _get_int("LOCK_FROM_SEC", 15)        # секунд до конца окна: с …
     LOCK_TO_SEC: int = _get_int("LOCK_TO_SEC", 6)             # … до
     LOCK_MIN_PRICE: float = _get_float("LOCK_MIN_PRICE", 0.95)
@@ -161,8 +161,10 @@ class Settings:
     SAFE_SHORT_SEC: int = _get_int("SAFE_SHORT_SEC", 15)       # остальным монетам — только за столько с до конца и ближе
     SAFE_RULES: str = os.getenv("SAFE_RULES", "10:3,15:4,20:6,62:12")
     SAFE_TO_SEC: int = _get_int("SAFE_TO_SEC", 6)              # позже не входим
-    SAFE_MIN_PRICE: float = _get_float("SAFE_MIN_PRICE", 0.95)
-    SAFE_MAX_PRICE: float = _get_float("SAFE_MAX_PRICE", 0.99)  # он же потолок ордера
+    # 13.12: в архиве цены лежат как float32 (0.95 → 0.9499999, 0.99 → 0.9900001), и разбор незаметно не брал входы ровно
+    # по 0.95 и 0.99. С чистыми ценами (как вживую) 0.95–0.99 дало 4 проигрыша (BTC по 0.99, ETH по 0.95), 0.96–0.98 — 0.
+    SAFE_MIN_PRICE: float = _get_float("SAFE_MIN_PRICE", 0.96)
+    SAFE_MAX_PRICE: float = _get_float("SAFE_MAX_PRICE", 0.98)  # он же потолок ордера
     # BTC: запас не ниже порога и по быстрым ценам бирж (Binance + Coinbase опережают Chainlink на 1–2 с): рывок против
     # нас, которого Chainlink ещё не видит, — не входим
     SAFE_FAST: bool = _get_bool("SAFE_FAST", True)
