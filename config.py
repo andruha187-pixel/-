@@ -162,6 +162,11 @@ class Settings:
     FOLLOWC_MIN_PRICE: float = _get_float("FOLLOWC_MIN_PRICE", 0.95)
     FOLLOWC_MAX_PRICE: float = _get_float("FOLLOWC_MAX_PRICE", 0.98)   # он же потолок нашего ордера
     FOLLOWC_NEED_LEADER: bool = _get_bool("FOLLOWC_NEED_LEADER", True)
+    # ⏭ Пропуск окна, если его первая покупка за 20–35 с до конца (участок — как у 👣). У ⛓ по умолчанию выключен: правило
+    # выведено на архиве по замене его сделок («первое касание ask лидера 0.95–0.99»), а по его настоящим сделкам
+    # 09–15.12 (BTC 5m, первая покупка в участке ⛓ по 0.95–0.98) за 20–35 с — 38 окон, 0 проигрышей, +2.5% на ставку
+    # (35–45 с: 21 окно, +2.8%; 5–20 с: 29 окон, +2.5%).
+    FOLLOWC_SKIP: bool = _get_bool("FOLLOWC_SKIP", False)
     FOLLOWC_STAKE_USDC: float = _get_float("FOLLOWC_STAKE_USDC", 5.0)
     FOLLOWC_STAKE_PCT: float = _get_float("FOLLOWC_STAKE_PCT", 0.0)
     POLYGON_WS_URL: str = os.getenv("POLYGON_WS_URL", "wss://polygon-bor-rpc.publicnode.com")
