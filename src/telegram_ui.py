@@ -30,6 +30,7 @@ TG_TEXT_LIMIT = 4096
 _await: dict = {"kind": None}
 BACK = Btn("◀️ Назад", callback_data="m")
 STAKE_PRESETS = {"imp": (3, 5, 10, 20), "lock": (5, 10, 20, 50), "follow": (5, 10, 20, 50), "safe": (5, 10, 20, 50),
+                 "followc": (5, 10, 20, 50),
                  "ethv": (5, 10, 20), "ethc": (5, 10, 20)}
 PCT_PRESETS = {"safe": (10, 20)}             # кнопки «% банка» (у остальных — только ✏️)
 STOP_PRESETS = (0, 25, 50, 100)
@@ -52,6 +53,14 @@ BACKTEST = {
     "ethc": "Идея открытого бота doge-8 («Prob Chase»), проверена на нашем архиве ETH: ~2 ставки в день, выигрыш 60% "
             "при цене 0.56, +12% на ставку, вход на 2 с позже — тоже +12%. Но ставок мало, разброс огромный — пока это "
             "гипотеза, а не доказанный плюс. Проигрывает 4 из 10. Только тест.",
+    "followc": "Тот же кошелёк hanbaoji888, что у 👣, но без угадывания: бот подписан на события его сделок в "
+               "блокчейне Polygon (биржа Polymarket пишет каждую сделку событием OrderFilled). Разбор 15.12: время его "
+               "сделки в блокчейне отстаёт от потока биржи на 0.6 с в медиане (95% — до 1.5 с), а публичная история — "
+               "на ~3 мин. Когда сделка точно его, 👣 зарабатывал: 116 реальных ставок, 1 проигрыш, +$123 (+2.6%); "
+               "его собственные окна 10–15.12 — 2 проигрыша на 271. Настройки по умолчанию — из того же разбора: "
+               "его цена 0.95–0.98, за 45–5 с до конца (все 4 проигрыша 👣 после 13.12 — входы за 48–54 с).\n"
+               "Пока это тест рядом с 👣: сравниваем, сколько его сделок видно и насколько быстро. Задержку из "
+               "блокчейна видно на экране (позже потока биржи на N с).",
     "imp": "Архив 20.10–09.12 (50 дней): BTC 175 ставок +11.1% на ставку, ETH 151 +6.0%, BNB 113 +8.3%, HYPE 116 "
            "+12.2% (обе половины периода в плюсе); SOL +1.7%, XRP −3%, DOGE −2.6% — выключены. Выигрывает ~72% при "
            "средней цене 0.67. С проскальзыванием 1¢ — около +7.7%.",
@@ -71,7 +80,12 @@ BACKTEST = {
               "(15m) на ставку в обеих половинах архива.\n"
               "v2.9: ⏭ такие окна пропускаем, 🪜 сразу только «разведка» в 5 акций. 263 живых сигнала при $80: +$225 "
               "вместо +$175, минусы −$25 вместо −$180. Архив: +0.02% → +0.22% на вход (с задержкой 2 с: −0.14% → "
-              "+0.12%).",
+              "+0.12%).\n"
+              "Разбор 15.12: «авто» размеров было выключено, и бот ставил по списку «50,75,80,120» — 370 из 453 "
+              "сигналов были чужими сделками на 50 акций / $50 (он так не ставит: 80/81/120). Реальные ставки: когда "
+              "он был с нами — 116, 1 проигрыш, +$123; когда в окне не торговал — 206, 5 проигрышей, −$35; когда стоял "
+              "против нас — 5 из 5 проигрышей, −$189. v3.3: авто снова включено; рядом — ⛓ След-блокчейн (его "
+              "настоящие сделки из блокчейна) для сравнения.",
 }
 
 
@@ -171,6 +185,7 @@ PARAMS = {
              ("fast", "⚡ Биржи")),
     "follow": (("win", "⏱ Окно"), ("price", "💲 Цена"), ("sizes", "📦 Размеры"), ("lead", "🧭 Лидер"),
                ("tf", "🕐 Рынки"), ("split", "🪜 Частями"), ("skip", "⏭ Пропуск"), ("hedge", "🛡 Хедж")),
+    "followc": (("win", "⏱ Окно"), ("price", "💲 Цена"), ("lead", "🧭 Лидер")),
 }
 PARAMS_PER_ROW = 4
 PROMPTS = {
@@ -208,7 +223,8 @@ PROMPTS = {
     ("follow", "win"): "✏️ Где ловить его сделки — секунд до конца окна: «62-5» (у него 7–60, чаще ~42).",
     ("follow", "price"): "✏️ Цена 👣: «0.95-0.99» — и его сделки, и наша покупка (верх — потолок нашего ордера).",
     ("follow", "sizes"): "✏️ Размеры его почерка: «авто» — бот сам берёт их из его последних сделок и обновляет, если он "
-                         "сменит сумму (по умолчанию); или свой список через запятую «50,75,80,120» — N акций или на $N.",
+                         "сменит сумму (по умолчанию); или свой список через запятую «80,81,120» — N акций или на $N "
+                         "(тогда авто выключится).",
     ("follow", "lead"): "✏️ Только если его сторона = лидер по формуле Polymarket: «да» или «нет».",
     ("follow", "tf"): "✏️ Рынки: «5m,15m», «5m» или «15m».",
     ("follow", "split"): "✏️ 🪜 Вход частями, если сигнал пришёл раньше, чем за N с до конца (до начала 60-секундной "
@@ -222,6 +238,13 @@ PROMPTS = {
                          "меньше Zσ, а другая сторона стоит ≤ цены — купить её на столько же акций. «тест» — только в "
                          "тест-ставках (копим статистику), «да» — и в реальных, «нет» — без хеджа; можно с числами: "
                          "«да 1.25 0.05» (Z и цена).",
+    ("followc", "win"): "✏️ Его покупки за сколько секунд до конца брать ⛓: «45-5» (разбор 15.12: входы 👣 за 48–54 с "
+                        "проиграли все 4).",
+    ("followc", "price"): "✏️ Цена ⛓: «0.95-0.98» — и его покупки, и наша (верх — потолок нашего ордера).",
+    ("followc", "lead"): "✏️ ⛓ только если его сторона = лидер по формуле Polymarket: «да» или «нет».",
+    ("g", "flip"): "✏️ 🛡 Переворот (реальные 🔒/🛡/👣/⛓): если ордер исполнился дешевле сигнала на ≥N¢, сразу купить другую "
+                   "сторону на столько же акций, пока пара (наша цена + её) не дороже M. «да 5 1.15» — по умолчанию "
+                   "(N=5¢, M=1.15: потеря ≤15% вместо всей ставки); «нет» — выключить.",
     ("all", "usd"): "✏️ Ставка в $ — например «5» (от 1 до 1000). Реальная — не меньше 5 акций.",
     ("all", "pct"): "✏️ Ставка в % банка — например «2» (от 0.1 до 100). Банк — баланс кошелька, а если не "
                     "читается — заданный в ⚙️ Общих; неизвестен — фиксированная $.",
@@ -261,6 +284,10 @@ def _current(p: str, kind: str) -> str:
                               f"через {g('follow_split_wait'):g} с") if g("follow_split") else "нет (сразу всей суммой)",
         ("follow", "skip"): (f"первый сигнал за {g('follow_skip_to')}–{g('follow_skip_from')} с — окно не ставим"
                              if int(g("follow_skip_from") or 0) > int(g("follow_skip_to") or 0) else "нет"),
+        ("followc", "win"): f"{g('followc_from')}–{g('followc_to')} с",
+        ("followc", "price"): f"{g('followc_pmin'):.2f}–{g('followc_pmax'):.2f}",
+        ("followc", "lead"): "да" if g("followc_lead") else "нет",
+        ("g", "flip"): _flip_text(),
         ("follow", "hedge"): ({"on": "тест и реальные", "test": "только тест"}.get(g("follow_hedge"), "")
                               + f": запас < {g('follow_hedge_z'):g}σ и другая сторона ≤{g('follow_hedge_max'):.2f}"
                               if g("follow_hedge") in ("on", "test") else "нет"),
@@ -301,7 +328,14 @@ def strat_text(p: str, head: str = "") -> str:
         lines += S.safe_lines()
     if p == "follow":
         from src import follow
+        lines.append("Размеры почерка: " + _follow_sizes())
         lines += follow.lines()
+    if p == "followc":
+        from src import chain_follow
+        lines += chain_follow.lines()
+    if p in ("lock", "safe", "follow", "followc"):
+        from src import flip_guard
+        lines.append(flip_guard.line())
     if p == "ethv":
         lines.append("Только ETH: на BTC, SOL, XRP, BNB, DOGE, HYPE то же правило на архиве около нуля или в минусе.")
     if p == "ethc":
@@ -345,6 +379,11 @@ def confirm_strat_live_text(p: str) -> str:
                      f"по ≤{runtime_state.get('safe_pmax'):.2f}. Не исполнилось — бот ждёт, пока условие снова выполнится "
                      f"(до {runtime_state.get('safe_tries')} ордеров за окно). Каждый ордер — в файле lock_attempts "
                      "(strategy = safe). Начни с $5 на 2–3 дня: проверить, как исполняется.")
+    if p == "followc":
+        lines.append("Его покупку бот видит в блокчейне через 1–3 с после сделки; ордер — FAK по "
+                     f"≤{runtime_state.get('followc_pmax'):.2f} (готовый, если подписан для 👣 на ту же сумму, иначе "
+                     "обычной отправкой). Начни с $5: сначала посмотреть на экране ⛓, сколько его сделок видно и как "
+                     "быстро.")
     if runtime_state.get("dry_run"):
         lines.append("Бот сейчас в 🧪 DRY RUN — реальные пойдут после «🔴 Включить LIVE» в главном меню.")
     if not settings.POLY_PRIVATE_KEY:
@@ -400,6 +439,11 @@ def parse_secs(text: str) -> list[int]:
 def _follow_sizes() -> str:
     from src import follow
     return follow.sizes_text()
+
+
+def _flip_text() -> str:
+    from src import flip_guard
+    return flip_guard.settings_text()
 
 
 def apply_input(p: str, kind: str, text: str) -> str:
@@ -482,6 +526,41 @@ def apply_input(p: str, kind: str, text: str) -> str:
         rs.set("follow_from", hi)
         rs.set("follow_to", lo)
         return f"✅ 👣 ловит его сделки за {hi}–{lo} с до конца."
+    if p == "followc" and kind == "win":
+        secs = parse_secs(text)
+        if len(secs) != 2:
+            raise ValueError("нужно два числа секунд — например «45-5»")
+        hi, lo = max(secs), min(secs)
+        if not (1 <= lo < hi <= 300):
+            raise ValueError("секунды от 1 до 300")
+        rs.set("followc_from", hi)
+        rs.set("followc_to", lo)
+        return f"✅ ⛓ берёт его покупки за {hi}–{lo} с до конца."
+    if p == "followc" and kind == "lead":
+        t = text.strip().lower()
+        if t not in ("да", "нет", "yes", "no", "1", "0", "вкл", "выкл"):
+            raise ValueError("ответь «да» или «нет»")
+        rs.set("followc_lead", t in ("да", "yes", "1", "вкл"))
+        return "✅ ⛓: " + ("только когда его сторона — лидер по формуле." if rs.get("followc_lead") else "без условия лидера.")
+    if p == "g" and kind == "flip":
+        low = text.strip().lower()
+        if any(low.startswith(w) for w in _OFF):
+            rs.set("flip_on", False)
+            return "✅ 🛡 Переворот выключен."
+        vals = _numbers(low)
+        if len(vals) > 2:
+            raise ValueError("«да», «да 5 1.15» или «нет»")
+        if vals:
+            gap = vals[0] / 100 if vals[0] >= 1 else vals[0]
+            if not 0.01 <= gap <= 0.5:
+                raise ValueError("порог — от 1 до 50 центов")
+            rs.set("flip_gap", gap)
+        if len(vals) == 2:
+            if not 1.0 <= vals[1] <= 1.9:
+                raise ValueError("пара — от 1.00 до 1.90")
+            rs.set("flip_pair", vals[1])
+        rs.set("flip_on", True)
+        return "✅ 🛡 Переворот: " + _flip_text() + "."
     if p == "follow" and kind == "sizes":
         if text.strip().lower() in ("авто", "auto", "а"):
             rs.set("follow_auto", True)
@@ -589,7 +668,7 @@ def apply_input(p: str, kind: str, text: str) -> str:
         v = parse_number(text, 1, 5, allow_off=False)
         rs.set("lock_tries", int(v))
         return f"✅ Попыток 🔒 за окно: {rs.get('lock_tries')}."
-    if kind == "price" and p in ("imp", "lock", "follow", "safe", "ethv"):
+    if kind == "price" and p in ("imp", "lock", "follow", "followc", "safe", "ethv"):
         a, b = parse_range(text, *rs.PRICE_LIMITS)
         rs.set(f"{p}_pmin", a)
         rs.set(f"{p}_pmax", b)
@@ -691,6 +770,7 @@ def general_text(head: str = "") -> str:
         (f"Банк для ставок в %: ${b:.2f} ({src})" if b is not None else f"Банк для ставок в %: {src}")
         + (f"; вручную ${runtime_state.get('bank_manual'):g}" if runtime_state.get("bank_manual") else ""),
         f"Ключ кошелька: {'есть' if settings.POLY_PRIVATE_KEY else 'нет — только тест'}",
+        f"🛡 Переворот (реальные 🔒/🛡/👣/⛓): {_flip_text()}",
     ]
     if storage.DB_SWITCHED:
         lines.append(db_switched_text())
@@ -711,7 +791,7 @@ def general_markup() -> InlineKeyboardMarkup:
     return _menu(
         tuple(Btn(_mark(_same(stop, v)) + (f"стоп ${v:g}" if v else "без стопа"), callback_data=f"gs:{v:g}")
               for v in STOP_PRESETS) + (Btn("✏️ стоп", callback_data="in:g:stop"),),
-        (Btn("✏️ банк вручную", callback_data="in:g:bank"),),
+        (Btn("✏️ банк вручную", callback_data="in:g:bank"), Btn("🛡 Переворот", callback_data="in:g:flip")),
         (Btn("🔄 Обновить", callback_data="g"), BACK),
     )
 
@@ -741,6 +821,9 @@ def stats_text() -> str:
         if p == "follow":
             from src import follow
             lines += ["  " + x for x in follow.lines()]
+        if p == "followc":
+            from src import chain_follow
+            lines += ["  " + x for x in chain_follow.lines()]
     from src import fastfeed, hf
     lines += ["", windows.status_line(), fastfeed.status_line()
               + f"; записано концов окон BTC за сутки: {hf.storage.hf_count(time.time() - 86400)}"]

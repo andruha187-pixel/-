@@ -27,6 +27,10 @@
    +2.7% на ставку. Тот же быстрый цикл, что у 🔒 (по каждому
    изменению стакана), ордера подписаны заранее; не исполнилось — бот ждёт, пока условие снова выполнится, до
    safe_tries ордеров за окно. Попытки — в lock_attempts (strategy = safe, z, z_fast).
+⛓ След-блокчейн (followc, v3.3) — те же входы hanbaoji888, что у 👣, но его сделки бот видит в блокчейне Polygon
+   (src/chain_follow.py), а не угадывает по «почерку». Ставки окон 15m — followc15.
+🛡 Переворот (v3.3, src/flip_guard.py) — у реальных 🔒/🛡/👣/⛓: исполнилось на ≥ flip_gap дешевле ask сигнала — сразу
+   другая сторона на столько же акций, если пара ≤ flip_pair.
 
 Тестовая ставка — по живому стакану (сколько можно купить не дороже потолка), с комиссией тейкера. Реальная — FAK не
 дороже потолка, если стратегия 🔴, бот в LIVE и дневной стоп не сработал; не исполнилось — снова, пока условие
@@ -51,11 +55,13 @@ META = {
     "lock": {"name": "🔒 Замок 5m", "short": "🔒 Замок", "tf": "5m"},
     "follow": {"name": "👣 След 5m/15m", "short": "👣 След", "tf": "5m"},
     "follow15": {"name": "👣 След 15m", "short": "👣 След 15m", "tf": "15m"},   # ставки 👣 по окнам 15m
+    "followc": {"name": "⛓ След-блокчейн", "short": "⛓ След-чейн", "tf": "5m"},  # тот же кошелёк, но по блокчейну
+    "followc15": {"name": "⛓ След-блокчейн 15m", "short": "⛓ След-чейн 15m", "tf": "15m"},
     "safe": {"name": "🛡 Сейф 5m", "short": "🛡 Сейф", "tf": "5m"},
     "ethv": {"name": "🎯 Недооценка ETH 5m", "short": "🎯 Недооценка ETH", "tf": "5m"},
     "ethc": {"name": "🏃 Погоня ETH 5m", "short": "🏃 Погоня ETH", "tf": "5m"},
 }
-ORDER = ("safe", "imp", "lock", "follow", "ethv", "ethc")
+ORDER = ("safe", "imp", "lock", "follow", "followc", "ethv", "ethc")
 MIN_ORDER_SHARES = 5.0        # меньше 5 акций биржа ордер не берёт
 MIN_TRADE_USDC = 1.0          # тестовая покупка меньше — «мало объёма», пробуем дальше
 PRICE_SLIP = 0.01             # потолок — ask + 1¢, но не выше верхней границы цены стратегии
@@ -92,8 +98,10 @@ _clock = time.time                             # часы 🔒 в реально
 
 
 def reset() -> None:
-    from src import follow, hf
+    from src import chain_follow, flip_guard, follow, hf
     follow.reset()
+    chain_follow.reset()
+    flip_guard.reset()
     hf.reset()
     _k_cache.clear()
     _presign_started.clear()
@@ -146,6 +154,8 @@ def price_range(p: str) -> tuple[float, float]:
         return float(_rs("safe_pmin")), float(_rs("safe_pmax"))
     if p in ("follow", "follow15"):
         return float(_rs("follow_pmin")), float(_rs("follow_pmax"))
+    if p in ("followc", "followc15"):
+        return float(_rs("followc_pmin")), float(_rs("followc_pmax"))
     return 0.01, 0.99                                           # убранные стратегии (старые ставки в истории)
 
 
@@ -225,6 +235,13 @@ def rule_text(p: str) -> str:
                 + (f"; 🛡 хедж{' (только тест)' if _rs('follow_hedge') == 'test' else ''}: запас по быстрым ценам "
                    f"< {_rs('follow_hedge_z'):g}σ и другая сторона ≤{_rs('follow_hedge_max'):.2f} — купить её на "
                    f"столько же акций" if _rs("follow_hedge") in ("on", "test") else ""))
+    if p == "followc":
+        return (f"покупка кошелька hanbaoji888, увиденная в блокчейне Polygon ({', '.join(sorted(_follow_tfs()))}), "
+                f"по {_rs('followc_pmin'):.2f}–{_rs('followc_pmax'):.2f} за {_rs('followc_from')}–{_rs('followc_to')} с "
+                f"до конца" + (", сторона = лидер по формуле" if _rs("followc_lead") else "")
+                + f" → та же сторона по ≤{_rs('followc_pmax'):.2f}, одна ставка на окно"
+                + (f"; ⏭ первая его покупка за {_rs('follow_skip_to')}–{_rs('follow_skip_from')} с — окно пропускаем "
+                   f"(как у 👣)" if int(_rs("follow_skip_from") or 0) > int(_rs("follow_skip_to") or 0) else ""))
     if p == "lock":
         gap = float(_rs("lock_gap"))
         return (f"за {_rs('lock_from')}–{_rs('lock_to')} с до конца: лидер по формуле Polymarket (средняя Chainlink за "
@@ -1031,13 +1048,28 @@ async def _lock_live(w, info: dict, base: dict, cap: float, usdc: float, t_sig: 
     lat, since, cur, fill_path = fill_lat
     price = round(spent / shares, 4) if shares > 0 else cap
     row = dict(base, ts=int(time.time()), t_left=round(cur["t_left"], 2), ask=cur.get("ask"))
-    storage.trade_log(**row, price=price, size_usdc=round(spent, 2), shares=round(shares, 4),
-                      fee_usdc=fee_for(asset, "5m", spent, price), dry_run=0, status=status or "matched",
-                      order_id=",".join(oids)[:500],
-                      note=(f"{info_txt}, ответ биржи {lat:.0f} мс, от сигнала {since:.0f} мс; " + note)[:300])
+    tid = storage.trade_log(**row, price=price, size_usdc=round(spent, 2), shares=round(shares, 4),
+                            fee_usdc=fee_for(asset, "5m", spent, price), dry_run=0, status=status or "matched",
+                            order_id=",".join(oids)[:500],
+                            note=(f"{info_txt}, ответ биржи {lat:.0f} мс, от сигнала {since:.0f} мс; " + note)[:300])
+    flip = await _flip_check("lock", w, tid, token, side, cur.get("ask"), spent, shares)
     _spawn(refresh_bank(force=True))
     await notify(f"✅ 🔒 Замок {asset.upper()}: {side} ${spent:.2f} по {price:.3f} за {cur['t_left']:.0f} с до конца "
                  f"(ответ биржи {lat:.0f} мс, {'готовый ордер' if fill_path == 'presigned' else 'обычная отправка'})")
+    if flip:
+        await notify(flip)
+
+
+async def _flip_check(p: str, w, tid, token: str, side: str, sig_ask, spent: float, shares: float) -> str | None:
+    """🛡 Переворот (src/flip_guard.py): купилось намного дешевле сигнала — сразу другая сторона (если ещё дешёвая)."""
+    from src import flip_guard
+    try:
+        opp = w.down if token == w.up else w.up
+        return await flip_guard.check(p, asset=w.asset, tf="5m", row_id=tid, token=token, opp=opp, side=side,
+                                      sig_ask=sig_ask, spent=spent, shares=shares, end_ts=w.end)
+    except Exception as exc:  # noqa: BLE001
+        log.warning("🛡 переворот %s: %s", p, exc)
+        return None
 
 
 def _maybe_presign(w, now: float) -> None:
@@ -1558,14 +1590,17 @@ async def _safe_live(w, info: dict, base: dict, cap: float, usdc: float, t_sig: 
     price = round(spent / shares, 4) if shares > 0 else cap
     row = dict(base, ts=int(time.time()), t_left=round(c0["t_left"], 2), ask=c0.get("ask"), z=round(c0["z"], 3))
     part = f"; куплено ${spent:.2f} из ${usdc:.2f} ({last})" if usdc - spent >= min_order and last else ""
-    storage.trade_log(**row, price=price, size_usdc=round(spent, 2), shares=round(shares, 4),
-                      fee_usdc=fee_for(asset, "5m", spent, price), dry_run=0, status=status or "matched",
-                      order_id=",".join(oids)[:500],
-                      note=(f"{info_txt}, ответ биржи {lat:.0f} мс, от сигнала {since:.0f} мс{part}; " + note)[:300])
+    tid = storage.trade_log(**row, price=price, size_usdc=round(spent, 2), shares=round(shares, 4),
+                            fee_usdc=fee_for(asset, "5m", spent, price), dry_run=0, status=status or "matched",
+                            order_id=",".join(oids)[:500],
+                            note=(f"{info_txt}, ответ биржи {lat:.0f} мс, от сигнала {since:.0f} мс{part}; " + note)[:300])
+    flip = await _flip_check("safe", w, tid, token, side, c0.get("ask"), spent, shares)
     _spawn(refresh_bank(force=True))
     await notify(f"✅ 🛡 Сейф {asset.upper()}: {side} ${spent:.2f} по {price:.3f} за {c0['t_left']:.0f} с до конца, "
                  f"запас Z {c0['z']:.1f} (ответ биржи {lat:.0f} мс, "
                  f"{'готовый ордер' if fill_path == 'presigned' else 'обычная отправка'})")
+    if flip:
+        await notify(flip)
 
 
 def safe_lines(since_ts: float = 0, until_ts: float | None = None) -> list[str]:
@@ -1732,9 +1767,9 @@ async def run_forever() -> None:
     """Тик раз в секунду: окна (запись, рынки, исходы) и стратегии; отдельно — исходы и итоги (запросы к Gamma) и
     быстрый цикл 🔒 Замка (на его участке входа — каждые LOCK_POLL_MS мс)."""
     await asyncio.sleep(3)
-    from src import fastfeed, follow, hf
-    await asyncio.gather(_tick_loop(), _settle_loop(), _lock_loop(), follow.run_forever(), fastfeed.run_forever(),
-                         hf.run_forever())
+    from src import chain_follow, fastfeed, follow, hf
+    await asyncio.gather(_tick_loop(), _settle_loop(), _lock_loop(), follow.run_forever(), chain_follow.run_forever(),
+                         fastfeed.run_forever(), hf.run_forever())
 
 
 async def _tick_loop() -> None:

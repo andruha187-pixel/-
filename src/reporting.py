@@ -9,6 +9,8 @@
                        bid DOWN], исход;
     *_follow_signals.csv / *_follow_his.csv — 👣: сигналы его почерка из потока (он/не он, ставка) и его сделки из
                        публичной истории (задержка истории, поймал ли бот);
+    *_follow_chain.csv — ⛓: его сделки из блокчейна Polygon (насколько позже потока биржи пришли — ws_lag, что сделал
+                       бот: ставка или почему нет);
     *_hf_btc.zip     — последние 75 с окон BTC 5m/15m за сутки, каждые 0.2 с: Binance спот/фьючерсы, Coinbase,
                        Chainlink, стакан + все сделки рынка с мс (разбор источника данных hanbaoji888);
     *_lock_attempts.csv — попытки 🔒 Замка и 🛡 Сейфа (колонка strategy): тест/реально, готовый ордер или обычный,
@@ -97,11 +99,13 @@ def build_files(since_ts: int = 0, now: float | None = None) -> list[tuple[str, 
     if got:
         data, n = got
         files.append((_write(f"{base}_hf_btc.zip", data), f"⏱ Концы окон BTC каждые 0.2 с (сутки): {n} окон"))
-    for table, title in (("follow_signals", "👣 Сигналы его почерка"), ("follow_his", "👣 Его сделки из истории")):
+    cols_of = {"follow_signals": storage.FSIG_COLUMNS, "follow_his": storage.FHIS_COLUMNS,
+               "follow_chain": storage.FCHAIN_COLUMNS}
+    for table, title in (("follow_signals", "👣 Сигналы его почерка"), ("follow_his", "👣 Его сделки из истории"),
+                         ("follow_chain", "⛓ Его сделки из блокчейна")):
         rows = storage.follow_export(table, since_ts)
         if rows:
-            cols = storage.FSIG_COLUMNS if table == "follow_signals" else storage.FHIS_COLUMNS
-            files.append((_write(f"{base}_{table}.csv", _csv_bytes(cols, rows)), f"{title}: {len(rows)}"))
+            files.append((_write(f"{base}_{table}.csv", _csv_bytes(cols_of[table], rows)), f"{title}: {len(rows)}"))
     la = storage.lock_attempts_export(since_ts)
     if la:
         files.append((_write(f"{base}_lock_attempts.csv", _csv_bytes(storage.LOCK_COLUMNS, la)),
@@ -142,6 +146,9 @@ def day_summary(day: int) -> str:
         if p == "follow":
             from src import follow
             lines += ["  " + x for x in follow.lines(day, day + DAY)]
+        if p == "followc":
+            from src import chain_follow
+            lines += ["  " + x for x in chain_follow.lines(day, day + DAY)]
     return "\n".join(lines)
 
 

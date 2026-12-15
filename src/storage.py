@@ -11,6 +11,8 @@ SQLite-хранилище бота стратегий:
                  другая сторона: $, акций, цена, комиссия, за сколько секунд до конца);
   follow_signals / follow_his — 👣 След: сигналы «его почерка» из потока сделок и его настоящие сделки из публичной
                  истории (кто есть кто, задержка истории, какие его сделки бот пропустил);
+  follow_chain — ⛓ След-блокчейн: его сделки из событий OrderFilled биржи на Polygon (блок, tx, сторона, цена,
+                 размер, за сколько секунд до конца, насколько позже потока биржи пришло — ws_lag, что сделал бот);
   hf_windows   — последние 75 с окон BTC каждые 0.2 с: цены Binance/фьючерсов/Coinbase, Chainlink, стакан и все
                  сделки рынка (для разбора, откуда берёт данные hanbaoji888);
   lock_attempts — каждая попытка входа 🔒 Замка и 🛡 Сейфа (колонка strategy): тест/реально, предподписанный ордер
@@ -176,6 +178,32 @@ CREATE TABLE IF NOT EXISTS follow_his (
 );
 CREATE INDEX IF NOT EXISTS idx_follow_his_ts ON follow_his(trade_ts);
 
+CREATE TABLE IF NOT EXISTS follow_chain (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    ts REAL NOT NULL,
+    block INTEGER,
+    tx TEXT,
+    log_index INTEGER,
+    exchange TEXT,
+    role TEXT,
+    asset TEXT,
+    tf TEXT,
+    start_ts INTEGER,
+    side TEXT,
+    order_side TEXT,
+    token_id TEXT,
+    price REAL,
+    size REAL,
+    t_left REAL,
+    ws_lag REAL,
+    leader TEXT,
+    ask REAL,
+    action TEXT,
+    trade_id INTEGER,
+    UNIQUE(tx, log_index)
+);
+CREATE INDEX IF NOT EXISTS idx_follow_chain_ts ON follow_chain(ts);
+
 CREATE TABLE IF NOT EXISTS hf_windows (
     id INTEGER PRIMARY KEY AUTOINCREMENT,
     asset TEXT NOT NULL,
@@ -214,7 +242,7 @@ DB_WAS_NEW = False
 # (чужой файл, наш файл, почему) — если по DB_PATH лежала база другого бота и мы завели свою рядом; иначе None
 DB_SWITCHED: tuple | None = None
 _OUR_TABLES = {"bot_settings", "windows", "windows4h", "trades", "lock_attempts", "follow_signals", "follow_his",
-               "hf_windows"}
+               "follow_chain", "hf_windows"}
 ALT_DB_NAMES = ("strategies_bot.db", "strategies_bot_2.db", "strategies_bot_3.db")
 
 
@@ -225,7 +253,7 @@ def _required() -> dict[str, set]:
             "windows": set(WINDOW_COLUMNS) - later.get("windows", set()),
             "windows4h": set(W4_COLUMNS), "trades": set(TRADE_COLUMNS) - later.get("trades", set()),
             "lock_attempts": set(LOCK_COLUMNS) - later.get("lock_attempts", set()),
-            "follow_signals": set(FSIG_COLUMNS), "follow_his": set(FHIS_COLUMNS),
+            "follow_signals": set(FSIG_COLUMNS), "follow_his": set(FHIS_COLUMNS), "follow_chain": set(FCHAIN_COLUMNS),
             "hf_windows": {"asset", "tf", "start_ts", "path", "trades"}}
 
 
@@ -477,7 +505,8 @@ def trade_settle(trade_id: int, outcome: str, pnl_usdc: float) -> bool:
         return cur.rowcount > 0
 
 
-_GROUP = {"follow": ("follow", "follow15")}     # 👣: ставки окон 5m и 15m — одна стратегия на экране
+_GROUP = {"follow": ("follow", "follow15"),     # 👣: ставки окон 5m и 15m — одна стратегия на экране
+          "followc": ("followc", "followc15")}  # ⛓ — так же
 
 
 def trades_since(since_ts: int, strategy: str | None = None) -> list[dict]:
@@ -565,6 +594,8 @@ FSIG_COLUMNS = ["id", "ts", "trade_ts", "asset", "tf", "start_ts", "side", "toke
                 "gap_pct", "ask", "action", "trade_id", "confirmed", "his_id"]
 FHIS_COLUMNS = ["id", "trade_ts", "seen_ts", "delay_sec", "asset", "tf", "start_ts", "slug", "side", "token_id", "price",
                 "size", "tx", "t_left", "signal_id"]
+FCHAIN_COLUMNS = ["id", "ts", "block", "tx", "log_index", "exchange", "role", "asset", "tf", "start_ts", "side",
+                  "order_side", "token_id", "price", "size", "t_left", "ws_lag", "leader", "ask", "action", "trade_id"]
 
 
 def _insert(table: str, allowed: list, f: dict, ignore: bool = False) -> int | None:
@@ -631,7 +662,30 @@ def fhis_rows(since_ts: float = 0, until_ts: float | None = None) -> list[dict]:
         return [dict(zip(FHIS_COLUMNS, r)) for r in conn.execute(q + " ORDER BY trade_ts", a).fetchall()]
 
 
+def fchain_log(**f) -> int | None:
+    """⛓ Его сделка из блокчейна (событие OrderFilled); то же событие второй раз — None."""
+    return _insert("follow_chain", FCHAIN_COLUMNS, f, ignore=True)
+
+
+def fchain_update(row_id: int, **f) -> None:
+    _update("follow_chain", FCHAIN_COLUMNS, row_id, f)
+
+
+def fchain_rows(since_ts: float = 0, until_ts: float | None = None) -> list[dict]:
+    q = f"SELECT {', '.join(FCHAIN_COLUMNS)} FROM follow_chain WHERE ts >= ?"
+    a: list = [float(since_ts)]
+    if until_ts is not None:
+        q += " AND ts < ?"
+        a.append(float(until_ts))
+    with _conn() as conn:
+        return [dict(zip(FCHAIN_COLUMNS, r)) for r in conn.execute(q + " ORDER BY ts, id", a).fetchall()]
+
+
 def follow_export(table: str, since_ts: float = 0) -> list[tuple]:
+    if table == "follow_chain":
+        with _conn() as conn:
+            return conn.execute(f"SELECT {', '.join(FCHAIN_COLUMNS)} FROM follow_chain WHERE ts >= ? ORDER BY ts",
+                                (float(since_ts),)).fetchall()
     cols, tcol = (FSIG_COLUMNS, "ts") if table == "follow_signals" else (FHIS_COLUMNS, "trade_ts")
     with _conn() as conn:
         return conn.execute(f"SELECT {', '.join(cols)} FROM {table} WHERE {tcol} >= ? ORDER BY {tcol}",

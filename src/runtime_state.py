@@ -2,8 +2,9 @@
 Настройки, которые меняются кнопками в Telegram: стартовые значения — из config (переменные окружения), дальше —
 в базе (bot_settings) и переживают рестарт, если база на постоянном томе.
 
-Стратегии — по префиксу: safe (🛡 Сейф 5m), imp (⚡ Импульс 5m), lock (🔒 Замок 5m), follow (👣 След), ethv (🎯 Недооценка
-ETH), ethc (🏃 Погоня ETH). ↩️ Откат (reb) и 🕓 Фаворит 4h (f4) убраны: их старые настройки в базе просто не читаются.
+Стратегии — по префиксу: safe (🛡 Сейф 5m), imp (⚡ Импульс 5m), lock (🔒 Замок 5m), follow (👣 След), followc (⛓ След по
+блокчейну), ethv (🎯 Недооценка ETH), ethc (🏃 Погоня ETH). ↩️ Откат (reb) и 🕓 Фаворит 4h (f4) убраны: их старые настройки
+в базе просто не читаются. flip_* — 🛡 Переворот (хедж реальной покупки, исполнившейся намного дешевле сигнала).
 У каждой: вкл/выкл (_on),
 🔴 реально (_live, иначе только тест), монеты (_coins), ставка: $ (_stake) или % банка (_pct, режим _mode).
 """
@@ -13,7 +14,7 @@ import builtins
 from config import settings
 from src import storage
 
-STRATS = ("safe", "imp", "lock", "follow", "ethv", "ethc")
+STRATS = ("safe", "imp", "lock", "follow", "followc", "ethv", "ethc")
 PRICE_LIMITS = (0.05, 0.99)
 STAKE_LIMITS = (1.0, 1000.0)
 PCT_LIMITS = (0.1, 100.0)
@@ -159,6 +160,16 @@ _DEFAULTS = {
     "follow_hedge": _hedge_mode(settings.FOLLOW_HEDGE),
     "follow_hedge_z": _range(0.1, 3)(settings.FOLLOW_HEDGE_Z),
     "follow_hedge_max": _range(0.01, 0.5)(settings.FOLLOW_HEDGE_MAX_PRICE),
+    **_strat_defaults("followc", settings.FOLLOWC_ON, settings.FOLLOWC_LIVE, settings.FOLLOWC_COINS,
+                      settings.FOLLOWC_STAKE_USDC, settings.FOLLOWC_STAKE_PCT),
+    "followc_from": _sec(3, 300)(max(settings.FOLLOWC_FROM_SEC, settings.FOLLOWC_TO_SEC)),
+    "followc_to": _sec(1, 299)(min(settings.FOLLOWC_FROM_SEC, settings.FOLLOWC_TO_SEC)),
+    "followc_pmin": _price(min(settings.FOLLOWC_MIN_PRICE, settings.FOLLOWC_MAX_PRICE)),
+    "followc_pmax": _price(max(settings.FOLLOWC_MIN_PRICE, settings.FOLLOWC_MAX_PRICE)),
+    "followc_lead": bool(settings.FOLLOWC_NEED_LEADER),
+    "flip_on": bool(settings.FLIP_ON),
+    "flip_gap": _range(0.01, 0.5)(settings.FLIP_GAP),
+    "flip_pair": _range(1.0, 1.9)(settings.FLIP_MAX_PAIR),
     **_strat_defaults("ethv", settings.ETHV_ON, settings.ETHV_LIVE, "eth", settings.ETHV_STAKE_USDC,
                       settings.ETHV_STAKE_PCT),
     "ethv_from": _sec(7, 60)(max(settings.ETHV_FROM_SEC, settings.ETHV_TO_SEC)),
@@ -189,6 +200,8 @@ _CASTERS = {
     "follow_split": _bool, "follow_split_from": _sec(0, 300), "follow_split_first": _range(5, 95),
     "follow_split_wait": _range(1, 30), "follow_hedge": _hedge_mode, "follow_hedge_z": _range(0.1, 3),
     "follow_hedge_max": _range(0.01, 0.5), "follow_skip_from": _sec(0, 300), "follow_skip_to": _sec(0, 300),
+    "followc_from": _sec(3, 300), "followc_to": _sec(1, 299), "followc_pmin": _price, "followc_pmax": _price,
+    "followc_lead": _bool, "flip_on": _bool, "flip_gap": _range(0.01, 0.5), "flip_pair": _range(1.0, 1.9),
     "ethv_from": _sec(7, 60), "ethv_to": _sec(6, 59), "ethv_pmin": _price, "ethv_pmax": _price,
     "ethv_edge": _range(0.01, 0.5),
     "ethc_from": _sec(31, 120), "ethc_to": _sec(30, 119), "ethc_pmax": _price, "ethc_cross": _range(0.01, 0.4),
@@ -201,7 +214,8 @@ for _p in STRATS:
 _state: dict = dict(_DEFAULTS)
 
 
-MIGRATIONS = ("migr_safe_price_1213",)
+MIGRATIONS = ("migr_safe_price_1213", "migr_follow_auto_1215")
+OLD_FOLLOW_SIZES = (50.0, 75.0)          # размеры старого списка по умолчанию — он так не ставит (разбор 15.12)
 
 
 def init_from_db() -> None:
@@ -231,6 +245,32 @@ def _migrate(stored: dict) -> None:
             set("safe_pmin", 0.96)
             set("safe_pmax", 0.98)
         storage.set_setting("migr_safe_price_1213", 1)
+    if "migr_follow_auto_1215" not in stored:
+        # 👣: размеры почерка снова «авто» (по его последним сделкам). Разбор 15.12: бот ставил по чужим сделкам на 50
+        # акций / $50 из списка «50,75,80,120» — авто его размеры 80/81/120 и не включило бы. Список без 50/75.
+        set("follow_auto", True)
+        old = _nums(stored.get("follow_sizes"))
+        sizes = [v for v in old if v not in OLD_FOLLOW_SIZES]
+        if not sizes or set_(old) <= {50.0, 75.0, 80.0, 120.0}:      # старый список по умолчанию — новый по умолчанию
+            set("follow_sizes", settings.FOLLOW_SIZES)
+        else:                                                        # свой список — только без 50/75
+            set("follow_sizes", ",".join(f"{v:g}" for v in sizes))
+        storage.set_setting("migr_follow_auto_1215", 1)
+
+
+set_ = builtins.set          # в модуле есть своя функция set(key, value)
+
+
+def _nums(raw) -> list[float]:
+    out = []
+    for part in str(raw or "").replace(";", ",").split(","):
+        try:
+            v = float(part.strip())
+        except ValueError:
+            continue
+        if v > 0:
+            out.append(v)
+    return out
 
 
 def get(key: str):

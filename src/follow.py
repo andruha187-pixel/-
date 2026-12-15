@@ -2,9 +2,12 @@
 👣 След — повтор входов кошелька hanbaoji888 (FOLLOW_WALLET).
 
 Почерк (его 536 сделок 02–09.12, выиграли все): только BTC, окна 5m и 15m, покупка по рынку за 5–62 с до конца,
-цена 0.94–0.99, размер 50/75/80/120 акций или на $50/$80/$120 (80.8 акции = $80 по 0.99). Размеры бот
+цена 0.94–0.99, размер 80/81/120 акций или на $80/$120 (80.8 акции = $80 по 0.99). Размеры бот
 держит сам («авто»): по его последним сделкам из истории; сменит он сумму — через 3 сделки новый размер уже в почерке,
-старый уходит, когда пропадёт из последних 60 сделок (и приходит сообщение в Telegram). Поток сделок рынка
+старый уходит, когда пропадёт из последних 60 сделок (и приходит сообщение в Telegram). Разбор 15.12: «авто» было
+выключено, и бот ставил по списку «50,75,80,120» — 370 из 453 сигналов оказались чужими сделками на 50 акций / $50.
+v3.3: авто снова включено (разовая правка настроек), почерк учится сразу при запуске, на экране — по скольким сделкам.
+Тот же кошелёк по блокчейну (без угадывания) — ⛓ src/chain_follow.py, отдельная стратегия followc. Поток сделок рынка
 (WS last_trade_price) приходит сразу, но без кошелька: бот ловит сделки его почерка и сразу ставит на ту же сторону
 (🧪 тест; 🔴 — реальный FAK по ≤ follow_pmax). По архиву: через 1 с после его первого входа купить по ≤0.99 можно было
 в 46% рынков, средняя цена 0.970, +3.5% на ставку (пока он не ошибается).
@@ -59,6 +62,7 @@ _w15_next_try: dict[str, float] = {}
 _done: set = set()
 _seen_his: set = set()
 api: dict = {"last_ok": 0.0, "error": "", "polls": 0, "started": time.time()}
+learned_info: dict = {"n": 0, "top": [], "ts": 0.0, "why": ""}       # последнее обучение почерка (для экрана 👣)
 
 
 def reset() -> None:
@@ -67,6 +71,7 @@ def reset() -> None:
     _done.clear()
     _seen_his.clear()
     api.update(last_ok=0.0, error="", polls=0, started=time.time())
+    learned_info.update(n=0, top=[], ts=0.0, why="")
     follow_guard.reset()
     _presigned.clear()
     _warm_last["ts"] = 0.0
@@ -100,8 +105,12 @@ def sizes() -> list[float]:
 def sizes_text() -> str:
     learned = _csv_nums(_rs("follow_learned")) if _rs("follow_auto") else []
     if learned:
-        return "авто: " + ",".join(f"{v:g}" for v in learned)
-    return ("авто, пока по списку: " if _rs("follow_auto") else "") + ",".join(f"{v:g}" for v in sizes())
+        n = learned_info.get("n") or 0
+        return "авто: " + ",".join(f"{v:g}" for v in learned) + (f" (по его последним {n} сделкам)" if n else "")
+    if _rs("follow_auto"):
+        why = learned_info.get("why") or "его сделок пока мало"
+        return f"авто, пока по списку: {','.join(f'{v:g}' for v in sizes())} ({why})"
+    return "вручную (авто выключено): " + ",".join(f"{v:g}" for v in sizes())
 
 
 def _roundness(n: int) -> int:
@@ -144,6 +153,9 @@ async def update_learned(now: float) -> str | None:
     if not _rs("follow_auto"):
         return None
     keep, info = learn(now)
+    learned_info.update(n=info.get("n", 0), top=info.get("top", []), ts=now,
+                        why="" if keep else f"его сделок за {settings.FOLLOW_LEARN_HOURS} ч: {info.get('n', 0)}, "
+                                            f"нужно ≥{settings.FOLLOW_LEARN_MIN_TRADES}")
     if not keep:
         return None
     new = ",".join(str(n) for n in keep)
@@ -175,10 +187,10 @@ def strat_of(tf: str) -> str:
     return "follow15" if tf == "15m" else "follow"
 
 
-def _window_of(token: str, now: float):
-    """(tf, окно) текущего окна 5m/15m монет 👣, где есть этот токен; иначе (None, None)."""
+def _window_of(token: str, now: float, p: str = "follow"):
+    """(tf, окно) текущего окна 5m/15m монет стратегии p (👣 или ⛓), где есть этот токен; иначе (None, None)."""
     use = tfs()
-    for asset in S.coins("follow"):
+    for asset in S.coins(p):
         if "5m" in use:
             w = windows.current(asset, now)
             if w is not None and token in (w.up, w.down):
@@ -190,17 +202,17 @@ def _window_of(token: str, now: float):
     return None, None
 
 
-def token_info(token: str, now: float) -> tuple | None:
-    """(монета, tf, старт, конец, сторона, слаг) для токена текущего окна 5m/15m монет 👣; чужой токен — None."""
-    tf, w = _window_of(token, now)
+def token_info(token: str, now: float, p: str = "follow") -> tuple | None:
+    """(монета, tf, старт, конец, сторона, слаг) для токена текущего окна 5m/15m монет стратегии p; чужой — None."""
+    tf, w = _window_of(token, now, p)
     if w is None:
         return None
     return w.asset, tf, w.start, w.end, "UP" if token == w.up else "DOWN", w.slug
 
 
-def opposite(token: str, now: float) -> str | None:
+def opposite(token: str, now: float, p: str = "follow") -> str | None:
     """Токен другой стороны того же окна (для 🛡 хеджа)."""
-    _tf, w = _window_of(token, now)
+    _tf, w = _window_of(token, now, p)
     if w is None:
         return None
     return w.down if token == w.up else w.up
@@ -209,11 +221,12 @@ def opposite(token: str, now: float) -> str | None:
 # --------------------------------------------------------- окна 15m ----
 
 async def tick15(now: float | None = None) -> None:
-    """Текущее окно 15m монет 👣: найти рынок, подписать стакан (и поток сделок), старое — отписать."""
+    """Текущее окно 15m монет 👣 и ⛓: найти рынок, подписать стакан (и поток сделок), старое — отписать."""
     now = time.time() if now is None else now
-    if "15m" not in tfs() or not S.on("follow"):
+    if "15m" not in tfs():
         return
-    for asset in S.coins("follow"):
+    assets = sorted({a for p in ("follow", "followc") if S.on(p) for a in S.coins(p)})
+    for asset in assets:
         start = int(now // STEP15 * STEP15)
         w = _w15.get(asset)
         if w is not None and w.start == start:
@@ -483,12 +496,27 @@ async def _live(base: dict, token: str, cap: float, usdc: float, note: str, guar
                            start=base["start_ts"], end=base["end_ts"], side=base["side"], token=token,
                            opp=guard.get("opp"), k=guard.get("k"), shares=shares, spent=spent, fee=fee,
                            rest=guard.get("rest") or 0.0, now=time.time())
+    flip = await flip_check("follow", base, tid, token, (guard or {}).get("opp"), spent, shares)
     S._spawn(S.refresh_bank(force=True))
     rest = (guard or {}).get("rest") or 0.0
     await S.notify(f"✅ 👣 След {base['asset'].upper()} {base['tf']}: {base['side']} ${spent:.2f} по {price:.3f} "
                    f"за {base['t_left']:.0f} с до конца ({lat:.0f} мс)"
                    + (f"; 🪜 остаток ${rest:.2f} — через {runtime_state.get('follow_split_wait'):g} с, если цена "
                       f"удержится" if rest > 0 else ""))
+    if flip:
+        await S.notify(flip)
+
+
+async def flip_check(p: str, base: dict, tid, token: str, opp: str | None, spent: float, shares: float) -> str | None:
+    """🛡 Переворот (src/flip_guard.py) для 👣 и ⛓: купилось намного дешевле ask сигнала — сразу другая сторона."""
+    from src import flip_guard
+    try:
+        return await flip_guard.check(p, asset=base["asset"], tf=base["tf"], row_id=tid, token=token, opp=opp,
+                                      side=base["side"], sig_ask=base.get("ask"), spent=spent, shares=shares,
+                                      end_ts=base["end_ts"])
+    except Exception as exc:  # noqa: BLE001
+        log.warning("🛡 переворот %s: %s", p, exc)
+        return None
 
 
 # ------------------------------------------- его сделки из истории ----
@@ -581,6 +609,10 @@ def ingest_his(trades: list[dict], now: float) -> int:
 
 
 async def api_loop() -> None:
+    try:                                          # почерк — сразу по сохранённой истории, не ждать его новой сделки
+        await update_learned(time.time())
+    except Exception as exc:  # noqa: BLE001
+        log.debug("follow learn: %s", exc)
     while True:
         await asyncio.sleep(settings.FOLLOW_POLL_SEC)
         if not S.on("follow"):
