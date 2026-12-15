@@ -103,6 +103,8 @@ def reset() -> None:
     follow.reset()
     chain_follow.reset()
     flip_guard.reset()
+    from src import polymarket_client
+    polymarket_client.reset_pause()
     hf.reset()
     _k_cache.clear()
     _presign_started.clear()
@@ -619,6 +621,18 @@ async def notify(text: str) -> None:
         pass
 
 
+async def _pause_note(exc: BaseException) -> None:
+    """⏸ Биржа на паузе: запомнить (новые реальные ордера не шлём PAUSE_SEC с) и сказать один раз за паузу."""
+    from src import polymarket_client
+    if isinstance(exc, polymarket_client.ExchangePaused):
+        return
+    if polymarket_client.note_pause(exc):
+        await notify(f"⏸ Биржа Polymarket не принимает ордера («{str(exc)[:120]}») — это пауза самой биржи "
+                     f"(перезапуск, обслуживание или сбой), не ошибка бота. Реальные ордера не шлю "
+                     f"{int(polymarket_client.PAUSE_SEC)} с, потом пробую снова; предподпись не выключаю. "
+                     f"Подробности — polymarket.com.")
+
+
 async def _notify_error(p: str, asset: str, exc: BaseException) -> None:
     key = f"{p}:{exc}".strip().lower()[:80]
     now = time.time()
@@ -949,6 +963,9 @@ async def _lock_send(token: str, cap: float, want: float, meta: dict, force_norm
     meta["path"] — каким путём ушёл (presigned / normal) — заполняется до отправки, видно и при ошибке.
     use_presign — брать ли готовые ордера (по умолчанию LOCK_PRESIGN; 👣 передаёт FOLLOW_PRESIGN)."""
     from src import polymarket_client
+    if polymarket_client.paused():                 # ⏸ биржа недавно отказала «на паузе» — не дёргаем её
+        meta["path"] = "paused"
+        raise polymarket_client.ExchangePaused(f"биржа на паузе: {polymarket_client.pause['reason']}")
     allowed = settings.LOCK_PRESIGN if use_presign is None else use_presign
     use = allowed and presign.status["enabled"] and not force_normal
     signed = presign.take(token, cap, want) if use else None
@@ -1011,6 +1028,11 @@ async def _lock_live(w, info: dict, base: dict, cap: float, usdc: float, t_sig: 
                 last = f"не исполнился по ≤{cap:.2f}"
                 await asyncio.sleep(LOCK_RETRY_SEC)
                 continue
+            if polymarket_client.is_pause_error(exc):        # ⏸ пауза биржи — не поломка предподписи
+                storage.lock_attempt_log(**row, status="PAUSED", error=f"{exc}"[:200], filled_usdc=0.0)
+                last = "⏸ биржа на паузе"
+                await _pause_note(exc)
+                break
             storage.lock_attempt_log(**row, status="ERROR", error=f"{exc}"[:200], filled_usdc=0.0)
             last = f"ошибка: {exc}"[:200]
             text = f"{exc}".lower()
@@ -1552,6 +1574,11 @@ async def _safe_live(w, info: dict, base: dict, cap: float, usdc: float, t_sig: 
                 storage.lock_attempt_log(**row, status="NOFILL", error=f"{exc}"[:200], filled_usdc=0.0)
                 last = f"не исполнился по ≤{cap:.2f}"
                 continue
+            if polymarket_client.is_pause_error(exc):        # ⏸ пауза биржи — не поломка предподписи
+                storage.lock_attempt_log(**row, status="PAUSED", error=f"{exc}"[:200], filled_usdc=0.0)
+                last = "⏸ биржа на паузе"
+                await _pause_note(exc)
+                break
             storage.lock_attempt_log(**row, status="ERROR", error=f"{exc}"[:200], filled_usdc=0.0)
             last = f"ошибка: {exc}"[:200]
             text = f"{exc}".lower()

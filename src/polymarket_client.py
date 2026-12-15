@@ -27,6 +27,7 @@ from __future__ import annotations
 import functools
 import inspect
 import math
+import time
 from dataclasses import dataclass
 from decimal import ROUND_CEILING, ROUND_FLOOR, Decimal, InvalidOperation
 
@@ -414,6 +415,46 @@ _FATAL_MARKERS = ("not enough balance", "insufficient balance", "insufficient fu
 
 def _text(exc: BaseException) -> str:
     return f"{type(exc).__name__}: {exc}".lower()
+
+
+# ⏸ Биржа на паузе (v3.3.4). По документации Polymarket: перезапуск движка — HTTP 425 («too early», restarting);
+# торговля выключена или «только отмены» — HTTP 503 {"error": "trading is disabled"}; 2 мин после перезапуска — только
+# post-only (HTTP 503, post_only_mode). Новые ордера в это время не слать, повторять позже. Это не ошибка подписи и не
+# ошибка нашего ордера: 15.12 в 17:24 такой ответ выключил предподпись 🔒/🛡 до рестарта.
+_PAUSE_MARKERS = ("trading is disabled", "trading is currently disabled", "cancel-only", "cancel only", "post_only_mode",
+                  "post-only mode", "post only mode", "too early", "restarting", "status_code=425", "status_code=503",
+                  "service unavailable")
+PAUSE_SEC = 30.0
+pause: dict = {"until": 0.0, "since": 0.0, "reason": "", "hits": 0}
+
+
+class ExchangePaused(RuntimeError):
+    """Биржа на паузе (отказ был недавно) — ордер не отправлялся."""
+
+
+def is_pause_error(exc: BaseException) -> bool:
+    if isinstance(exc, ExchangePaused):
+        return True
+    text = _text(exc)
+    return any(marker in text for marker in _PAUSE_MARKERS)
+
+
+def note_pause(exc: BaseException, now: float | None = None) -> bool:
+    """Запомнить отказ «биржа на паузе»: PAUSE_SEC с новые реальные ордера не шлём. True — пауза только началась."""
+    now = time.time() if now is None else now
+    fresh = now > pause["until"] + 60
+    if fresh:
+        pause.update(since=now, hits=0)
+    pause.update(until=now + PAUSE_SEC, reason=f"{exc}"[:150], hits=pause["hits"] + 1)
+    return fresh
+
+
+def paused(now: float | None = None) -> bool:
+    return (time.time() if now is None else now) < pause["until"]
+
+
+def reset_pause() -> None:
+    pause.update(until=0.0, since=0.0, reason="", hits=0)
 
 
 def is_no_fill_error(exc: BaseException) -> bool:

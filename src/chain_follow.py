@@ -343,13 +343,21 @@ def on_ws_trade(msg: dict, recv_ms: int | None = None) -> None:
     _ws_trades.append((now, tts, token, price, size))
 
 
-def ws_lag(token: str, size: float, now: float) -> float | None:
-    """На сколько секунд позже сделки в потоке биржи пришло событие из блокчейна (та же сделка: токен и размер)."""
+WS_MATCH_BEFORE = 20.0       # сделка в потоке биржи — не раньше чем за N с до блока (иначе это чужая того же размера)
+WS_MATCH_AFTER = 1.5         # и не позже блока (+ округление времени блока до секунды)
+
+
+def ws_lag(token: str, size: float, now: float, block_ts: float | None = None) -> float | None:
+    """На сколько секунд позже сделки в потоке биржи пришло событие из блокчейна (та же сделка: токен и размер). Если
+    известно время блока — сделку из потока ищем только рядом с ним: 15.12 «у 90% — до 56 с» были чужие сделки того
+    же размера за минуту до его."""
     tol = max(0.05, 0.01 * size)
+    lo, hi = ((block_ts - WS_MATCH_BEFORE, block_ts + WS_MATCH_AFTER) if block_ts is not None
+              else (float("-inf"), float("inf")))
     for recv, tts, tok, _pr, sz in reversed(_ws_trades):
         if now - recv > WS_KEEP_SEC:
             break
-        if tok == token and abs(sz - size) <= tol:
+        if tok == token and abs(sz - size) <= tol and lo <= tts <= hi:
             return round(now - tts, 2)
     return None
 
@@ -384,7 +392,8 @@ async def on_log(lg: dict, now: float | None = None, src: str = SRC_SUB) -> int 
     state["events"] += 1
     row = dict(ts=now, block_ts=log_ts(lg), block=d["block"], tx=d["tx"], log_index=d["log_index"],
                exchange=d["exchange"], role=d["role"], order_side=d["order_side"], token_id=d["token"],
-               price=round(d["price"], 4), size=round(d["size"], 4), ws_lag=ws_lag(d["token"], d["size"], now), src=src)
+               price=round(d["price"], 4), size=round(d["size"], 4), ws_lag=ws_lag(d["token"], d["size"], now, log_ts(lg)),
+               src=src)
     info = follow.token_info(d["token"], now, "followc")
     if info is None:
         return _save_live(row, action="не окно ⛓ (другая монета или рынок)")
@@ -438,6 +447,10 @@ def _decide(d: dict, info: tuple, t_left: float, now: float) -> tuple[str, int |
         return "против лидера по формуле", None, leader, ask
     if ask is None or float(ask) > pmax + 1e-9:
         return f"нет продавца ≤{pmax:.2f}", None, leader, ask
+    if float(ask) < pmin - 0.011:
+        # v3.3.4: его сторона уже дешевле диапазона — рынок ушёл после его покупки (15.12 тест-ставка по 0.622 вместо
+        # его ~0.97): это уже не его «почти верная» ставка, а другая
+        return f"рынок ушёл: его сторона по {float(ask):.2f} < {pmin:.2f}", None, leader, ask
     _mark(key)
     tid = _bet(info, d, float(ask), t_left, now, leader, st)
     return ("ставка" if tid else "ставка: мало объёма"), tid, leader, ask
@@ -1014,6 +1027,18 @@ def audit_line(now: float | None = None) -> str | None:
     return f"{head}: его сделок с подключения {a['his']} — " + ", ".join(parts) + ok
 
 
+def why_group(action: str) -> str:
+    """Причина «без ставки» без чисел — одной группой, какие бы настройки ни были в момент решения (15.12: «его цена
+    0.990 вне 0.95–0.98» после смены цены на 0.99 выглядело как ошибка)."""
+    a = str(action or "")
+    for start, name in (("его цена", "его цена вне диапазона"), ("вне участка", "вне участка по времени"),
+                        ("нет продавца", "нет продавца по нашей цене"), ("рынок ушёл", "рынок ушёл ниже диапазона"),
+                        (follow.SKIP_MARK, "⏭ пропуск окна"), ("ставка:", "мало объёма")):
+        if a.startswith(start):
+            return name
+    return a.split(" (")[0].split(":")[0]
+
+
 def _past(r: dict) -> bool:
     return str(r.get("action") or "").startswith(PAST_MARKS)
 
@@ -1061,11 +1086,10 @@ def lines(since_ts: float = 0, until_ts: float | None = None) -> list[str]:
         for r in live:
             a = str(r["action"] or "")
             if a and a != "ставка" and r["order_side"] == "BUY" and r["asset"]:
-                k = a.split(" (")[0].split(":")[0]
+                k = why_group(a)
                 why[k] = why.get(k, 0) + 1
         if why:
-            out.append("Без ставки: " + ", ".join(f"{k} — {v}" for k, v in
-                                                  sorted(why.items(), key=lambda kv: -kv[1])[:4]))
+            out.append("Без ставки: " + ", ".join(f"{k} — {v}" for k, v in sorted(why.items(), key=lambda kv: -kv[1])))
     if past:
         n_chk = sum(1 for r in past if str(r["action"]).startswith(CHECK_MARK))
         n_miss = len(past) - n_chk

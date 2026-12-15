@@ -379,6 +379,10 @@ async def send_buy(token: str, cap: float, usdc: float, asset: str, tries: int =
             text = f"{exc}".lower()
             if polymarket_client.is_no_fill_error(exc):
                 last = f"не исполнился по ≤{cap:.2f}"
+            elif polymarket_client.is_pause_error(exc):      # ⏸ пауза биржи — не поломка предподписи, повторять нечего
+                last = "⏸ биржа на паузе"
+                await S._pause_note(exc)
+                break
             elif meta["path"] == "presigned" and not force_normal:
                 # готовый ордер не приняли: «allowance» — обычная отправка сама выдаст разрешение; иначе предподпись
                 # выключаем (как у 🔒). Повтор — сразу и обычной отправкой, попытка не считается.
