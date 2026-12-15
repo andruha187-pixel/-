@@ -201,6 +201,10 @@ def safe_rules_text() -> str:
     return "за " + ", ".join(parts) if parts else "порогов нет"
 
 
+def follow_skip_on() -> bool:
+    return int(_rs("follow_skip_from") or 0) > int(_rs("follow_skip_to") or 0)
+
+
 def rule_text(p: str) -> str:
     if p == "safe":
         long_c = ", ".join(a.upper() for a in runtime_state.long_coins()) or "ни одной"
@@ -242,7 +246,7 @@ def rule_text(p: str) -> str:
                 f"до конца" + (", сторона = лидер по формуле" if _rs("followc_lead") else "")
                 + f" → та же сторона по ≤{_rs('followc_pmax'):.2f}, одна ставка на окно"
                 + (f"; ⏭ первая его покупка за {_rs('follow_skip_to')}–{_rs('follow_skip_from')} с — окно пропускаем "
-                   f"(как у 👣)" if int(_rs("follow_skip_from") or 0) > int(_rs("follow_skip_to") or 0) else ""))
+                   f"(как у 👣)" if _rs("followc_skip") and follow_skip_on() else ""))
     if p == "lock":
         gap = float(_rs("lock_gap"))
         return (f"за {_rs('lock_from')}–{_rs('lock_to')} с до конца: лидер по формуле Polymarket (средняя Chainlink за "

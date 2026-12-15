@@ -79,6 +79,8 @@ AUDIT_MAX_TX = 10            # квитанций за одну сверку
 AUDIT_MIN_AGE = 30           # сделка из истории старше N с — её событие уже должно было прийти
 BLK_KEEP = 2000
 CHECK_MAX_BLOCKS = 9000      # узлы ограничивают диапазон eth_getLogs (часто 10 000 блоков)
+CHECK_TRIES = 3              # проверка при подключении: попыток (узел за балансировщиком иногда отвечает ошибкой)
+CHECK_RETRY_SEC = 3.0
 SRC_SUB = "подписка"         # кто принёс событие первым (столбец src)
 SRC_POLL = "⚡ опрос"
 SRC_CHECK = "🔎 проверка"
@@ -92,7 +94,7 @@ state: dict = {"connected": False, "since": 0.0, "last_msg": 0.0, "block": None,
                "buys": 0, "bets": 0, "reconnects": 0, "error": "", "sub": None, "run_since": 0.0, "check": {},
                "audit": {}, "found": [], "heads_sub": None, "heads_err": "", "head_ts": 0.0, "head_stale": 0,
                "sub_missed": 0, "errors": 0, "last_err": "", "first_sub": 0, "first_poll": 0, "sub_ts": 0.0,
-               "refreshes": 0, "down_ts": 0.0,
+               "refreshes": 0, "down_ts": 0.0, "last_drop": "",
                "poll_lead": deque(maxlen=500), "sub_lead": deque(maxlen=500)}
 _done: set = set()
 _ws_trades: deque = deque(maxlen=5000)       # (пришло, время сделки, токен, цена, размер) — поток биржи для замера
@@ -109,7 +111,7 @@ def reset() -> None:
     state.update(connected=False, since=0.0, last_msg=0.0, block=None, block_ts=0.0, events=0, buys=0, bets=0,
                  reconnects=0, error="", sub=None, run_since=0.0, check={}, audit={}, found=[], heads_sub=None,
                  heads_err="", head_ts=0.0, head_stale=0, sub_missed=0, errors=0, last_err="", first_sub=0,
-                 first_poll=0, sub_ts=0.0, refreshes=0, down_ts=0.0)
+                 first_poll=0, sub_ts=0.0, refreshes=0, down_ts=0.0, last_drop="")
     state["poll_lead"].clear()
     state["sub_lead"].clear()
     _done.clear()
@@ -428,7 +430,7 @@ def _decide(d: dict, info: tuple, t_left: float, now: float) -> tuple[str, int |
         return f"вне участка ⛓ ({t_left:.0f} с до конца)", None, leader, ask
     if not pmin - 0.011 <= d["price"] <= pmax + 0.005:
         return f"его цена {d['price']:.3f} вне {pmin:.2f}–{pmax:.2f}", None, leader, ask
-    if follow.skip_zone(t_left):
+    if _rs("followc_skip") and follow.skip_zone(t_left):
         _mark(key)
         return f"{follow.SKIP_MARK} пропуск окна: первая его покупка за {t_left:.0f} с ({follow.skip_text()})", None, \
             leader, ask
@@ -544,14 +546,23 @@ async def check_recent(now: float | None = None, mins: int | None = None) -> dic
     res = {"ts": now, "min": mins, "found": 0, "last_ts": None, "error": ""}
     if not mins:
         return res
-    try:
-        head = _int(await rpc("eth_blockNumber", []))
-        span = min(CHECK_MAX_BLOCKS, mins * 60)                 # блок Polygon ~1.1 с: с запасом, лишнее — по времени
-        logs = await rpc("eth_getLogs", [log_filter(fromBlock=hex(max(0, head - span)), toBlock=hex(head))])
-    except Exception as exc:  # noqa: BLE001
-        res["error"] = f"{exc}"[:150]
+    span = min(CHECK_MAX_BLOCKS, mins * 60)                     # блок Polygon ~1.1 с: с запасом, лишнее — по времени
+    logs = None
+    for attempt in range(CHECK_TRIES):
+        try:
+            head = _int(await rpc("eth_blockNumber", []))
+            # до «latest», а не до head: на 15.12 сервер узла, отвечавший на eth_getLogs, ещё не знал блок head
+            # с другого сервера — «invalid block range params»
+            logs = await rpc("eth_getLogs", [log_filter(fromBlock=hex(max(0, head - span)), toBlock="latest")])
+            res["error"] = ""
+            break
+        except Exception as exc:  # noqa: BLE001
+            res["error"] = f"{exc}"[:150]
+            log.info("⛓ проверка при подключении (попытка %s): %s", attempt + 1, exc)
+            if attempt + 1 < CHECK_TRIES:
+                await asyncio.sleep(CHECK_RETRY_SEC)
+    if logs is None:
         state["check"] = res
-        log.info("⛓ проверка при подключении: %s", exc)
         return res
     for lg in logs or []:
         d = decode(lg)
@@ -875,10 +886,12 @@ async def _ws_loop() -> None:
                     hb.cancel()
                     _conn["ws"] = None
                     state["down_ts"] = time.time()
+                    state["last_drop"] = state["error"]
         except asyncio.CancelledError:
             raise
         except Exception as exc:  # noqa: BLE001
             state["error"] = f"{exc}"[:200]
+            state["last_drop"] = f"{type(exc).__name__}: {exc}"[:200] if f"{exc}" else type(exc).__name__
             log.info("⛓ узел Polygon: %s", exc)
         state["connected"] = False
         state["reconnects"] += 1
@@ -928,6 +941,10 @@ def poll_line() -> str:
 def guard_line() -> str | None:
     """🩺 Что делали страховки: переподписки, переподключения, сбои разбора."""
     parts = []
+    if state["reconnects"] and state["connected"]:
+        why = state["last_drop"] or "узел закрыл соединение"
+        ago = f" {_ago(state['down_ts'], time.time())}" if state["down_ts"] else ""
+        parts.append(f"переподключений {state['reconnects']} (последнее{ago}: {why})")
     if state["sub_missed"]:
         parts.append(f"подписка молчала, а опрос нашёл — переподписок {state['sub_missed']}")
     if state["head_stale"]:

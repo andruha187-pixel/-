@@ -178,6 +178,7 @@ _DEFAULTS = {
     "followc_pmin": _price(min(settings.FOLLOWC_MIN_PRICE, settings.FOLLOWC_MAX_PRICE)),
     "followc_pmax": _price(max(settings.FOLLOWC_MIN_PRICE, settings.FOLLOWC_MAX_PRICE)),
     "followc_lead": bool(settings.FOLLOWC_NEED_LEADER),
+    "followc_skip": bool(settings.FOLLOWC_SKIP),       # ⏭ пропуск 20–35 с у ⛓ (у 👣 — свой, follow_skip_*)
     "chain_found": "",                 # ⛓: контракты биржи, которые нашла сверка с историей (не из CHAIN_EXCHANGES)
     "flip_on": bool(settings.FLIP_ON),
     "flip_gap": _range(0.01, 0.5)(settings.FLIP_GAP),
@@ -213,7 +214,7 @@ _CASTERS = {
     "follow_split_wait": _range(1, 30), "follow_hedge": _hedge_mode, "follow_hedge_z": _range(0.1, 3),
     "follow_hedge_max": _range(0.01, 0.5), "follow_skip_from": _sec(0, 300), "follow_skip_to": _sec(0, 300),
     "followc_from": _sec(3, 300), "followc_to": _sec(1, 299), "followc_pmin": _price, "followc_pmax": _price,
-    "followc_lead": _bool, "chain_found": addr_csv, "flip_on": _bool, "flip_gap": _range(0.01, 0.5),
+    "followc_lead": _bool, "followc_skip": _bool, "chain_found": addr_csv, "flip_on": _bool, "flip_gap": _range(0.01, 0.5),
     "flip_pair": _range(1.0, 1.9),
     "ethv_from": _sec(7, 60), "ethv_to": _sec(6, 59), "ethv_pmin": _price, "ethv_pmax": _price,
     "ethv_edge": _range(0.01, 0.5),

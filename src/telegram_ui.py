@@ -188,7 +188,7 @@ PARAMS = {
              ("fast", "⚡ Биржи")),
     "follow": (("win", "⏱ Окно"), ("price", "💲 Цена"), ("sizes", "📦 Размеры"), ("lead", "🧭 Лидер"),
                ("tf", "🕐 Рынки"), ("split", "🪜 Частями"), ("skip", "⏭ Пропуск"), ("hedge", "🛡 Хедж")),
-    "followc": (("win", "⏱ Окно"), ("price", "💲 Цена"), ("lead", "🧭 Лидер")),
+    "followc": (("win", "⏱ Окно"), ("price", "💲 Цена"), ("lead", "🧭 Лидер"), ("skip", "⏭ Пропуск")),
 }
 PARAMS_PER_ROW = 4
 PROMPTS = {
@@ -245,6 +245,9 @@ PROMPTS = {
                         "проиграли все 4).",
     ("followc", "price"): "✏️ Цена ⛓: «0.95-0.98» — и его покупки, и наша (верх — потолок нашего ордера).",
     ("followc", "lead"): "✏️ ⛓ только если его сторона = лидер по формуле Polymarket: «да» или «нет».",
+    ("followc", "skip"): "✏️ ⏭ Пропускать окно, если его первая покупка за 20–35 с до конца (участок — как у 👣): «да» или "
+                         "«нет». По его настоящим сделкам 09–15.12 (BTC 5m) за 20–35 с — 38 окон, 0 проигрышей, +2.5% "
+                         "на ставку, поэтому у ⛓ по умолчанию «нет»; у 👣 пропуск свой.",
     ("g", "flip"): "✏️ 🛡 Переворот (реальные 🔒/🛡/👣/⛓): если ордер исполнился дешевле сигнала на ≥N¢, сразу купить другую "
                    "сторону на столько же акций, пока пара (наша цена + её) не дороже M. «да 5 1.15» — по умолчанию "
                    "(N=5¢, M=1.15: потеря ≤15% вместо всей ставки); «нет» — выключить.",
@@ -290,6 +293,8 @@ def _current(p: str, kind: str) -> str:
         ("followc", "win"): f"{g('followc_from')}–{g('followc_to')} с",
         ("followc", "price"): f"{g('followc_pmin'):.2f}–{g('followc_pmax'):.2f}",
         ("followc", "lead"): "да" if g("followc_lead") else "нет",
+        ("followc", "skip"): (f"да: его первая покупка за {g('follow_skip_to')}–{g('follow_skip_from')} с — окно не "
+                              f"ставим" if g("followc_skip") else "нет (ставим и за 20–35 с)"),
         ("g", "flip"): _flip_text(),
         ("follow", "hedge"): ({"on": "тест и реальные", "test": "только тест"}.get(g("follow_hedge"), "")
                               + f": запас < {g('follow_hedge_z'):g}σ и другая сторона ≤{g('follow_hedge_max'):.2f}"
@@ -545,6 +550,13 @@ def apply_input(p: str, kind: str, text: str) -> str:
             raise ValueError("ответь «да» или «нет»")
         rs.set("followc_lead", t in ("да", "yes", "1", "вкл"))
         return "✅ ⛓: " + ("только когда его сторона — лидер по формуле." if rs.get("followc_lead") else "без условия лидера.")
+    if p == "followc" and kind == "skip":
+        t = text.strip().lower()
+        if t not in ("да", "нет", "yes", "no", "1", "0", "вкл", "выкл"):
+            raise ValueError("ответь «да» или «нет»")
+        rs.set("followc_skip", t in ("да", "yes", "1", "вкл"))
+        return "✅ ⛓: " + (f"пропускаю окно, если его первая покупка за {rs.get('follow_skip_to')}–"
+                           f"{rs.get('follow_skip_from')} с." if rs.get("followc_skip") else "ставлю и за 20–35 с до конца.")
     if p == "g" and kind == "flip":
         low = text.strip().lower()
         if any(low.startswith(w) for w in _OFF):
