@@ -615,7 +615,7 @@ async def api_loop() -> None:
         log.debug("follow learn: %s", exc)
     while True:
         await asyncio.sleep(settings.FOLLOW_POLL_SEC)
-        if not S.on("follow"):
+        if not (S.on("follow") or S.on("followc")):      # история нужна и ⛓ — для 🧾 сверки с блокчейном
             continue
         try:
             trades = await fetch_his()

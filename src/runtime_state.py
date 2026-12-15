@@ -106,6 +106,17 @@ def _zrules_csv(v) -> str:
     return ",".join(f"{sec}:{z:g}" for sec, z in parse_zrules(v))
 
 
+def addr_csv(v) -> str:
+    """Адреса контрактов «0x…,0x…» → строчными, без повторов и мусора (⛓: найденные сверкой биржи)."""
+    raw = v if isinstance(v, (list, tuple, builtins.set)) else str(v or "").replace(";", ",").split(",")
+    ok = []
+    for a in raw:
+        a = str(a or "").strip().lower()
+        if a.startswith("0x") and len(a) == 42 and all(c in "0123456789abcdef" for c in a[2:]) and a not in ok:
+            ok.append(a)
+    return ",".join(ok)
+
+
 def _strat_defaults(p: str, on: bool, live: bool, coins: str, usd: float, pct: float, coins_fn=_coins_csv) -> dict:
     return {f"{p}_on": on, f"{p}_live": live, f"{p}_coins": coins_fn(coins), f"{p}_stake": _stake(usd),
             f"{p}_mode": "pct" if pct > 0 else "usd", f"{p}_pct": _pct(pct if pct > 0 else 1.0)}
@@ -167,6 +178,7 @@ _DEFAULTS = {
     "followc_pmin": _price(min(settings.FOLLOWC_MIN_PRICE, settings.FOLLOWC_MAX_PRICE)),
     "followc_pmax": _price(max(settings.FOLLOWC_MIN_PRICE, settings.FOLLOWC_MAX_PRICE)),
     "followc_lead": bool(settings.FOLLOWC_NEED_LEADER),
+    "chain_found": "",                 # ⛓: контракты биржи, которые нашла сверка с историей (не из CHAIN_EXCHANGES)
     "flip_on": bool(settings.FLIP_ON),
     "flip_gap": _range(0.01, 0.5)(settings.FLIP_GAP),
     "flip_pair": _range(1.0, 1.9)(settings.FLIP_MAX_PAIR),
@@ -201,7 +213,8 @@ _CASTERS = {
     "follow_split_wait": _range(1, 30), "follow_hedge": _hedge_mode, "follow_hedge_z": _range(0.1, 3),
     "follow_hedge_max": _range(0.01, 0.5), "follow_skip_from": _sec(0, 300), "follow_skip_to": _sec(0, 300),
     "followc_from": _sec(3, 300), "followc_to": _sec(1, 299), "followc_pmin": _price, "followc_pmax": _price,
-    "followc_lead": _bool, "flip_on": _bool, "flip_gap": _range(0.01, 0.5), "flip_pair": _range(1.0, 1.9),
+    "followc_lead": _bool, "chain_found": addr_csv, "flip_on": _bool, "flip_gap": _range(0.01, 0.5),
+    "flip_pair": _range(1.0, 1.9),
     "ethv_from": _sec(7, 60), "ethv_to": _sec(6, 59), "ethv_pmin": _price, "ethv_pmax": _price,
     "ethv_edge": _range(0.01, 0.5),
     "ethc_from": _sec(31, 120), "ethc_to": _sec(30, 119), "ethc_pmax": _price, "ethc_cross": _range(0.01, 0.4),
