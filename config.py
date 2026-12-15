@@ -165,13 +165,25 @@ class Settings:
     FOLLOWC_STAKE_USDC: float = _get_float("FOLLOWC_STAKE_USDC", 5.0)
     FOLLOWC_STAKE_PCT: float = _get_float("FOLLOWC_STAKE_PCT", 0.0)
     POLYGON_WS_URL: str = os.getenv("POLYGON_WS_URL", "wss://polygon-bor-rpc.publicnode.com")
-    # Биржи Polymarket на Polygon: CTF Exchange V2 и Neg Risk V2 (с 28.04.2026), старые V1 — на всякий случай
+    # HTTP-адрес того же узла — для проверки при подключении и сверки (квитанции сделок). Пусто — из POLYGON_WS_URL
+    # (wss:// → https://, путь с ключом тот же).
+    POLYGON_RPC_URL: str = os.getenv("POLYGON_RPC_URL", "")
+    # Биржи Polymarket на Polygon. Первая — через неё идут крипто-рынки Up/Down 5m/15m: 15.12 все 15 проверенных его
+    # сделок (09–15.12) — событие OrderFilled этого контракта, а в v3.3 его в списке не было, и ⛓ их не видела. Дальше —
+    # CTF Exchange V2 и Neg Risk V2 из документации (с 28.04.2026) и старые V1. Публичный узел требует список адресов в
+    # фильтре («по всем контрактам» не даёт), поэтому если биржа снова сменит контракт, его найдёт сверка с историей
+    # (CHAIN_AUDIT_SEC) — добавит сама и переподпишется.
     CHAIN_EXCHANGES: str = os.getenv(
         "CHAIN_EXCHANGES",
+        "0xe3333700ca9d93003f00f0f71f8515005f6c00aa,"
         "0xE111180000d2663C0091e4f400237545B87B996B,0xe2222d279d744050d28e00520010520000310F59,"
         "0x4bFb41d5B3570DeFd03C39a9A4D8dE6Bd8B8982E,0xC5d563A36AE78145C45a50134d48A1215220f80a")
     CHAIN_HEARTBEAT_SEC: int = _get_int("CHAIN_HEARTBEAT_SEC", 15)   # раз в N с — номер блока (связь жива?)
     CHAIN_STALE_SEC: int = _get_int("CHAIN_STALE_SEC", 60)           # ответов нет дольше — переподключиться
+    # При подключении: его сделки за последние N мин тем же фильтром (без ставок) — сразу видно, что ⛓ его видит. Он
+    # торгует раз в 30–60 мин, поэтому 2 ч; больше ~150 мин не берём — узлы ограничивают диапазон блоков (9000).
+    CHAIN_CHECK_MIN: int = _get_int("CHAIN_CHECK_MIN", 120)
+    CHAIN_AUDIT_SEC: int = _get_int("CHAIN_AUDIT_SEC", 300)          # раз в N с: история сделок ↔ блокчейн (0 — нет)
 
     # --- 🛡 Переворот (v3.3): реальная покупка исполнилась намного дешевле сигнала — рынок перевернулся, пока ордер шёл ---
     # 12.12 18:29: 🔒 сигнал по 0.96, BTC за ~1 с прыгнул на $31, ордер исполнился по 0.53 → −$30.6. Если цена покупки
