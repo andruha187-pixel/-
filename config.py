@@ -99,7 +99,9 @@ class Settings:
     FOLLOW_TO_SEC: int = _get_int("FOLLOW_TO_SEC", 5)          # … до
     FOLLOW_MIN_PRICE: float = _get_float("FOLLOW_MIN_PRICE", 0.95)
     FOLLOW_MAX_PRICE: float = _get_float("FOLLOW_MAX_PRICE", 0.99)
-    FOLLOW_SIZES: str = os.getenv("FOLLOW_SIZES", "50,75,80,120")   # акций или $ (80 акций / на $80) — запасной список
+    # v3.3: запасной список — только его размеры. 50/75 он не ставит: разбор 15.12 — 370 из 453 сигналов были чужими
+    # сделками по 50 акций / на $50, а 5 раз он сам стоял против нас (все 5 — проигрыши, −$189)
+    FOLLOW_SIZES: str = os.getenv("FOLLOW_SIZES", "80,81,120")   # акций или $ (80 акций / на $80) — запасной список
     FOLLOW_AUTO: bool = _get_bool("FOLLOW_AUTO", True)          # размеры — сами из его последних сделок
     FOLLOW_LEARN_LAST: int = _get_int("FOLLOW_LEARN_LAST", 60)  # по скольким его последним сделкам
     FOLLOW_LEARN_HOURS: int = _get_int("FOLLOW_LEARN_HOURS", 48)  # … и не старше
@@ -146,6 +148,39 @@ class Settings:
     FOLLOW_PRESIGN: bool = _get_bool("FOLLOW_PRESIGN", True)
     FOLLOW_PRESIGN_LEAD_SEC: int = _get_int("FOLLOW_PRESIGN_LEAD_SEC", 10)   # подписать за столько с до участка сигналов
     FOLLOW_WARM_EVERY_SEC: int = _get_int("FOLLOW_WARM_EVERY_SEC", 20)      # на участке — лёгкий запрос раз в N с (0 — нет)
+
+    # --- ⛓ След-блокчейн (v3.3): те же входы кошелька, но узнаём о них из блокчейна Polygon, а не по «почерку» ---
+    # Его сделка — событие OrderFilled биржи Polymarket (maker = его кошелёк). Разбор 15.12: время его сделки в истории
+    # (блок) отстаёт от потока биржи на 0.6 с в медиане (95% — до 1.5 с), а публичная история — на ~3 мин. Подписка на
+    # события кошелька по WebSocket узла Polygon: публичный узел без ключа по умолчанию; надёжнее — свой (Alchemy и т. п.):
+    # POLYGON_WS_URL=wss://polygon-mainnet.g.alchemy.com/v2/<ключ>. Тест и реальные ставки — отдельно от 👣.
+    FOLLOWC_ON: bool = _get_bool("FOLLOWC_ON", True)
+    FOLLOWC_LIVE: bool = _get_bool("FOLLOWC_LIVE", False)
+    FOLLOWC_COINS: str = os.getenv("FOLLOWC_COINS", "btc")
+    FOLLOWC_FROM_SEC: int = _get_int("FOLLOWC_FROM_SEC", 45)    # его покупка за столько с до конца и ближе (разбор 15.12:
+    FOLLOWC_TO_SEC: int = _get_int("FOLLOWC_TO_SEC", 5)         # все 4 проигрыша 👣 после смены — входы за 48–54 с)
+    FOLLOWC_MIN_PRICE: float = _get_float("FOLLOWC_MIN_PRICE", 0.95)
+    FOLLOWC_MAX_PRICE: float = _get_float("FOLLOWC_MAX_PRICE", 0.98)   # он же потолок нашего ордера
+    FOLLOWC_NEED_LEADER: bool = _get_bool("FOLLOWC_NEED_LEADER", True)
+    FOLLOWC_STAKE_USDC: float = _get_float("FOLLOWC_STAKE_USDC", 5.0)
+    FOLLOWC_STAKE_PCT: float = _get_float("FOLLOWC_STAKE_PCT", 0.0)
+    POLYGON_WS_URL: str = os.getenv("POLYGON_WS_URL", "wss://polygon-bor-rpc.publicnode.com")
+    # Биржи Polymarket на Polygon: CTF Exchange V2 и Neg Risk V2 (с 28.04.2026), старые V1 — на всякий случай
+    CHAIN_EXCHANGES: str = os.getenv(
+        "CHAIN_EXCHANGES",
+        "0xE111180000d2663C0091e4f400237545B87B996B,0xe2222d279d744050d28e00520010520000310F59,"
+        "0x4bFb41d5B3570DeFd03C39a9A4D8dE6Bd8B8982E,0xC5d563A36AE78145C45a50134d48A1215220f80a")
+    CHAIN_HEARTBEAT_SEC: int = _get_int("CHAIN_HEARTBEAT_SEC", 15)   # раз в N с — номер блока (связь жива?)
+    CHAIN_STALE_SEC: int = _get_int("CHAIN_STALE_SEC", 60)           # ответов нет дольше — переподключиться
+
+    # --- 🛡 Переворот (v3.3): реальная покупка исполнилась намного дешевле сигнала — рынок перевернулся, пока ордер шёл ---
+    # 12.12 18:29: 🔒 сигнал по 0.96, BTC за ~1 с прыгнул на $31, ордер исполнился по 0.53 → −$30.6. Если цена покупки
+    # ниже ask сигнала на ≥ FLIP_GAP, сразу покупаем другую сторону на столько же акций — но только пока пара (наша цена
+    # + её) не дороже FLIP_MAX_PAIR: проигрыш тогда ≤ (пара − 1) на акцию. Другая сторона уже дорогая — не хеджируем
+    # (это зафиксировало бы почти всю потерю, а так остаётся шанс). Только реальные ставки (в тесте переворотов нет).
+    FLIP_ON: bool = _get_bool("FLIP_ON", True)
+    FLIP_GAP: float = _get_float("FLIP_GAP", 0.05)
+    FLIP_MAX_PAIR: float = _get_float("FLIP_MAX_PAIR", 1.15)
 
     # --- 🛡 Сейф 5m (разбор 12.12: «сделки, которые не проигрывают») ---
     # Лидер по формуле Polymarket, когда запас до переворота огромный. Z = |прогноз итоговой средней − средняя до старта|
