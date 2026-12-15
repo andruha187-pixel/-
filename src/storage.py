@@ -13,7 +13,8 @@ SQLite-хранилище бота стратегий:
                  истории (кто есть кто, задержка истории, какие его сделки бот пропустил);
   follow_chain — ⛓ След-блокчейн: его сделки из событий OrderFilled биржи на Polygon (блок, время блока, tx, сторона,
                  цена, размер, за сколько секунд до конца, насколько позже потока биржи пришло — ws_lag, что сделал
-                 бот; «🔎 до подключения» — нашла проверка при подключении, «🕳 пропущено подпиской» — нашла сверка);
+                 бот; «🔎 до подключения» — нашла проверка при подключении, «🕳 пропущено подпиской» — нашла сверка;
+                 src — кто принёс событие первым: подписка или ⚡ опрос узла);
   hf_windows   — последние 75 с окон BTC каждые 0.2 с: цены Binance/фьючерсов/Coinbase, Chainlink, стакан и все
                  сделки рынка (для разбора, откуда берёт данные hanbaoji888);
   lock_attempts — каждая попытка входа 🔒 Замка и 🛡 Сейфа (колонка strategy): тест/реально, предподписанный ордер
@@ -202,6 +203,7 @@ CREATE TABLE IF NOT EXISTS follow_chain (
     ask REAL,
     action TEXT,
     trade_id INTEGER,
+    src TEXT,
     UNIQUE(tx, log_index)
 );
 CREATE INDEX IF NOT EXISTS idx_follow_chain_ts ON follow_chain(ts);
@@ -225,7 +227,8 @@ LOCK_LATER_COLUMNS = (("strategy", "TEXT"), ("z", "REAL"), ("z_fast", "REAL"))  
 _MIGRATIONS = {"windows": (("k_twap", "REAL"), ("end_twap", "REAL")),
                "trades": tuple((c, "REAL") for c in TRADE_GUARD_COLUMNS + TRADE_LATER_COLUMNS),
                "lock_attempts": LOCK_LATER_COLUMNS,
-               "follow_chain": (("block_ts", "REAL"),)}       # v3.3.1: время блока события
+               "follow_chain": (("block_ts", "REAL"),          # v3.3.1: время блока события
+                                ("src", "TEXT"))}              # v3.3.2: кто принёс первым — подписка / опрос / …
 
 
 @contextmanager
@@ -599,7 +602,8 @@ FSIG_COLUMNS = ["id", "ts", "trade_ts", "asset", "tf", "start_ts", "side", "toke
 FHIS_COLUMNS = ["id", "trade_ts", "seen_ts", "delay_sec", "asset", "tf", "start_ts", "slug", "side", "token_id", "price",
                 "size", "tx", "t_left", "signal_id"]
 FCHAIN_COLUMNS = ["id", "ts", "block_ts", "block", "tx", "log_index", "exchange", "role", "asset", "tf", "start_ts", "side",
-                  "order_side", "token_id", "price", "size", "t_left", "ws_lag", "leader", "ask", "action", "trade_id"]
+                  "order_side", "token_id", "price", "size", "t_left", "ws_lag", "leader", "ask", "action", "trade_id",
+                  "src"]
 
 
 def _insert(table: str, allowed: list, f: dict, ignore: bool = False) -> int | None:
@@ -692,13 +696,13 @@ def fchain_find(tx: str, log_index: int) -> dict | None:
     return dict(zip(FCHAIN_COLUMNS, r)) if r else None
 
 
-def fchain_by_tx(since_ts: float = 0) -> dict[str, list[str]]:
-    """⛓ tx (строчными) → что записано по его событиям этой транзакции (action), для сверки с историей."""
-    out: dict[str, list[str]] = {}
+def fchain_by_tx(since_ts: float = 0) -> dict[str, list[tuple[str, str]]]:
+    """⛓ tx (строчными) → [(action, src)] по его событиям этой транзакции — для сверки с историей."""
+    out: dict[str, list[tuple[str, str]]] = {}
     with _conn() as conn:
-        for tx, action in conn.execute("SELECT tx, action FROM follow_chain WHERE ts >= ? AND tx IS NOT NULL",
-                                       (float(since_ts),)).fetchall():
-            out.setdefault(str(tx).lower(), []).append(str(action or ""))
+        for tx, action, src in conn.execute("SELECT tx, action, src FROM follow_chain WHERE ts >= ? AND tx IS NOT NULL",
+                                            (float(since_ts),)).fetchall():
+            out.setdefault(str(tx).lower(), []).append((str(action or ""), str(src or "")))
     return out
 
 

@@ -106,7 +106,7 @@ def build_files(since_ts: int = 0, now: float | None = None) -> list[tuple[str, 
         rows = storage.follow_export(table, since_ts)
         if table == "follow_chain" and S.on("followc"):        # ⛓ — всегда, даже пустой: видно, что подписка жива
             from src import chain_follow
-            cap = f"{title}: {len(rows)}\n" + "\n".join(chain_follow.lines()[:4])
+            cap = f"{title}: {len(rows)}\n" + "\n".join(chain_follow.lines()[:6])
             files.append((_write(f"{base}_{table}.csv", _csv_bytes(cols_of[table], rows)), cap))
         elif rows:
             files.append((_write(f"{base}_{table}.csv", _csv_bytes(cols_of[table], rows)), f"{title}: {len(rows)}"))

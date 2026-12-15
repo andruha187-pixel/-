@@ -32,13 +32,26 @@ v3.3.1. В v3.3 подписка слушала только контракты 
      добавляется (chain_found, переживает рестарт), подписка обновляется, в Telegram — сообщение; из списка — подписка
      пропустила (обрыв связи?). Пропущенное — строка «🕳 пропущено подпиской» (без ставки).
 Публичный узел без ключа требует список адресов в фильтре — подписаться «на все контракты» нельзя, поэтому сверка.
+
+v3.3.2. У пользователя 15.12 подписка за ~1.5 ч не принесла ни одной из 3 его сделок: соединение живо, номер блока идёт,
+а события нет (сверка: «поймала 0, пропущено 3»). Свежая подписка тем же фильтром на том же узле приносит 100% событий —
+бесплатный узел со временем молча теряет подписку. Поэтому три страховки:
+  ⚡ опрос — в зоне ставок (за followc_from+10 … followc_to−1 с до конца окна) раз в CHAIN_POLL_SEC бот сам спрашивает
+     новые блоки тем же фильтром (eth_getLogs по HTTP). Событие, которое опрос нашёл раньше подписки, сразу идёт в работу
+     (ставка, если всё сошлось); одно событие решается один раз, кто бы его ни принёс (столбец src — кто был первым);
+  переподписка — опрос нашёл его сделку, а подписка не принесла её за CHAIN_SUB_GRACE_SEC с → подписка мертва, заново;
+  новые блоки — на том же соединении подписка newHeads (блок каждые ~1–2 с): не идут CHAIN_HEAD_STALE_SEC с —
+     переподключение;
+  обновление — раз в CHAIN_RESUB_SEC с новая подписка на том же соединении, старая снимается (узел мог молча «забыть»
+     подписку, по которой событий нет по 30–60 мин).
+Сбой разбора одного события больше не рвёт соединение (считается в «ошибок разбора»).
 """
 from __future__ import annotations
 import asyncio
 import json
 import logging
 import time
-from collections import deque
+from collections import OrderedDict, deque
 from urllib.parse import urlsplit
 
 import httpx
@@ -55,6 +68,8 @@ T_V1 = "0xd0a08e8c493f9c94f29311604c9de1b4e8c8d4c06bd0c789af57f2d65bfec0f6"  # (
 T_V2 = "0xd543adfd945773f1a62f74f0ee55a5e3b9b1a28262980ba90b1a89f2ea84d8ee"  # (bytes32,address,address,uint8,uint256×4,bytes32×2)
 UNIT = 1_000_000
 SUB_ID = 1
+HEADS_ID = 3
+UNSUB_ID = 4
 HB_ID0 = 100
 WS_KEEP_SEC = 60
 CHECK_MARK = "🔎 до подключения"            # строка проверки при подключении (событие до подписки; ставок нет)
@@ -64,25 +79,48 @@ AUDIT_MAX_TX = 10            # квитанций за одну сверку
 AUDIT_MIN_AGE = 30           # сделка из истории старше N с — её событие уже должно было прийти
 BLK_KEEP = 2000
 CHECK_MAX_BLOCKS = 9000      # узлы ограничивают диапазон eth_getLogs (часто 10 000 блоков)
+SRC_SUB = "подписка"         # кто принёс событие первым (столбец src)
+SRC_POLL = "⚡ опрос"
+SRC_CHECK = "🔎 проверка"
+SRC_AUDIT = "🧾 сверка"
+POLL_BACK = 3                # вход в зону: опрос начинает с head−3 (раньше зоны его сделки нам не нужны)
+POLL_OVERLAP = 3             # каждый опрос повторяет 3 прошлых блока (узел за балансировщиком мог их ещё не знать)
+POLL_MAX_GAP = 40            # пропуск больше N блоков — начать заново с head−3
+SEEN_KEEP = 5000
 
 state: dict = {"connected": False, "since": 0.0, "last_msg": 0.0, "block": None, "block_ts": 0.0, "events": 0,
                "buys": 0, "bets": 0, "reconnects": 0, "error": "", "sub": None, "run_since": 0.0, "check": {},
-               "audit": {}, "found": []}
+               "audit": {}, "found": [], "heads_sub": None, "heads_err": "", "head_ts": 0.0, "head_stale": 0,
+               "sub_missed": 0, "errors": 0, "last_err": "", "first_sub": 0, "first_poll": 0, "sub_ts": 0.0,
+               "refreshes": 0, "down_ts": 0.0,
+               "poll_lead": deque(maxlen=500), "sub_lead": deque(maxlen=500)}
 _done: set = set()
 _ws_trades: deque = deque(maxlen=5000)       # (пришло, время сделки, токен, цена, размер) — поток биржи для замера
 _audited: set = set()                        # tx, квитанции которых сверка уже смотрела
 _blk_ts: dict = {}                           # номер блока → время блока
 _conn: dict = {"ws": None}                   # текущее соединение (сверка закрывает его, чтобы переподписаться)
+_http: dict = {"client": None}               # HTTP-клиент узла (держит соединение — опрос раз в 2 с)
+_poll: dict = {"last": None, "ts": 0.0, "n": 0, "found": 0, "errors": 0, "error": "", "last_error": ""}
+_seen: OrderedDict = OrderedDict()           # (tx, log_index) → [кто принёс первым, когда, второй уже был?]
+_sub_got: set = set()                        # события, которые принесла подписка (хоть и позже опроса)
 
 
 def reset() -> None:
     state.update(connected=False, since=0.0, last_msg=0.0, block=None, block_ts=0.0, events=0, buys=0, bets=0,
-                 reconnects=0, error="", sub=None, run_since=0.0, check={}, audit={}, found=[])
+                 reconnects=0, error="", sub=None, run_since=0.0, check={}, audit={}, found=[], heads_sub=None,
+                 heads_err="", head_ts=0.0, head_stale=0, sub_missed=0, errors=0, last_err="", first_sub=0,
+                 first_poll=0, sub_ts=0.0, refreshes=0, down_ts=0.0)
+    state["poll_lead"].clear()
+    state["sub_lead"].clear()
     _done.clear()
     _ws_trades.clear()
     _audited.clear()
     _blk_ts.clear()
     _conn["ws"] = None
+    _http["client"] = None
+    _poll.update(last=None, ts=0.0, n=0, found=0, errors=0, error="", last_error="")
+    _seen.clear()
+    _sub_got.clear()
 
 
 def _rs(key: str):
@@ -116,6 +154,10 @@ def sub_request(req_id: int = SUB_ID) -> dict:
     return {"jsonrpc": "2.0", "id": req_id, "method": "eth_subscribe", "params": ["logs", log_filter()]}
 
 
+def heads_request() -> dict:
+    return {"jsonrpc": "2.0", "id": HEADS_ID, "method": "eth_subscribe", "params": ["newHeads"]}
+
+
 def rpc_url() -> str:
     """HTTP-адрес узла: POLYGON_RPC_URL, иначе POLYGON_WS_URL с https:// вместо wss:// (путь с ключом тот же)."""
     u = str(settings.POLYGON_RPC_URL or "").strip()
@@ -129,12 +171,50 @@ def rpc_url() -> str:
     return w
 
 
+async def _post(body, timeout: float):
+    """POST на HTTP-адрес узла; клиент держит соединение (опрос раз в секунду без новой TLS-связи), после сбоя — новый."""
+    client = _http["client"]
+    if client is None or getattr(client, "is_closed", False):
+        client = _http["client"] = httpx.AsyncClient(timeout=timeout)
+    try:
+        r = await client.post(rpc_url(), json=body, timeout=timeout)
+        r.raise_for_status()
+        return r.json()
+    except Exception:
+        _http["client"] = None
+        try:
+            await client.aclose()
+        except Exception:  # noqa: BLE001
+            pass
+        raise
+
+
+def _err_text(method: str, err) -> str:
+    return f"{method}: {err.get('message') if isinstance(err, dict) else err}"[:200]
+
+
+async def rpc_batch(calls: list[tuple[str, list]], timeout: float = 10.0) -> list:
+    """Несколько вызовов одним HTTP-запросом (JSON-RPC batch) — ответы в порядке вызовов; ошибка любого — RuntimeError."""
+    msg = await _post([{"jsonrpc": "2.0", "id": i + 1, "method": m, "params": p} for i, (m, p) in enumerate(calls)],
+                      timeout)
+    if not isinstance(msg, list):
+        err = msg.get("error") if isinstance(msg, dict) else msg
+        raise RuntimeError(_err_text("пакет запросов", err))
+    by_id = {x.get("id"): x for x in msg if isinstance(x, dict)}
+    out = []
+    for i, (m, _p) in enumerate(calls):
+        x = by_id.get(i + 1)
+        if x is None:
+            raise RuntimeError(f"{m}: нет ответа в пакете")
+        if x.get("error"):
+            raise RuntimeError(_err_text(m, x["error"]))
+        out.append(x.get("result"))
+    return out
+
+
 async def rpc(method: str, params: list, timeout: float = 25.0):
     """Один запрос JSON-RPC к узлу по HTTP; ошибка узла — RuntimeError с его текстом."""
-    async with httpx.AsyncClient(timeout=timeout) as client:
-        r = await client.post(rpc_url(), json={"jsonrpc": "2.0", "id": 1, "method": method, "params": params})
-        r.raise_for_status()
-        msg = r.json()
+    msg = await _post({"jsonrpc": "2.0", "id": 1, "method": method, "params": params}, timeout)
     err = msg.get("error") if isinstance(msg, dict) else None
     if err:
         raise RuntimeError(f"{method}: {err.get('message') if isinstance(err, dict) else err}"[:200])
@@ -274,16 +354,35 @@ def ws_lag(token: str, size: float, now: float) -> float | None:
 
 # ----------------------------------------------------------- решение ----
 
-async def on_log(lg: dict, now: float | None = None) -> int | None:
-    """Событие из подписки → строка follow_chain (+ ставка ⛓, если всё сошлось). Возвращает id строки."""
+async def on_log(lg: dict, now: float | None = None, src: str = SRC_SUB) -> int | None:
+    """Его событие (из подписки или ⚡ опроса) → строка follow_chain (+ ставка ⛓, если всё сошлось). Одно событие
+    решается один раз: кто принёс вторым — только замер, кто был быстрее. Возвращает id строки."""
     now = time.time() if now is None else now
     d = decode(lg)
     if d is None:
         return None
+    k = (d["tx"], d["log_index"])
+    if src == SRC_SUB:
+        _sub_got.add(k)
+        if len(_sub_got) > SEEN_KEEP * 2:
+            _sub_got.clear()
+            _sub_got.add(k)
+    first = _seen.get(k)
+    if first is not None:
+        if first[0] != src and not first[2]:               # замер «кто быстрее» — один раз на событие
+            first[2] = True
+            (state["poll_lead"] if first[0] == SRC_POLL else state["sub_lead"]).append(round(now - first[1], 2))
+        return None
+    _seen[k] = [src, now, False]
+    while len(_seen) > SEEN_KEEP:
+        _seen.popitem(last=False)
+    state["first_poll" if src == SRC_POLL else "first_sub"] += 1
+    if src == SRC_POLL and settings.CHAIN_SUB_GRACE_SEC > 0:
+        S._spawn(_watch_sub(k, log_ts(lg)))
     state["events"] += 1
     row = dict(ts=now, block_ts=log_ts(lg), block=d["block"], tx=d["tx"], log_index=d["log_index"],
                exchange=d["exchange"], role=d["role"], order_side=d["order_side"], token_id=d["token"],
-               price=round(d["price"], 4), size=round(d["size"], 4), ws_lag=ws_lag(d["token"], d["size"], now))
+               price=round(d["price"], 4), size=round(d["size"], 4), ws_lag=ws_lag(d["token"], d["size"], now), src=src)
     info = follow.token_info(d["token"], now, "followc")
     if info is None:
         return _save_live(row, action="не окно ⛓ (другая монета или рынок)")
@@ -416,12 +515,12 @@ def past_info(token: str, ts: float) -> tuple | None:
     return None
 
 
-def past_row(d: dict, ts: float | None, action: str, now: float) -> int | None:
-    """Строка follow_chain для события, которое пришло не по подписке (ставок по таким нет)."""
+def past_row(d: dict, ts: float | None, action: str, now: float, src: str = SRC_CHECK) -> int | None:
+    """Строка follow_chain для прошлого события (🔎 проверка, 🧾 сверка) — ставок по таким нет."""
     t = ts if ts is not None else now
     row = dict(ts=t, block_ts=ts, block=d["block"], tx=d["tx"], log_index=d["log_index"], exchange=d["exchange"],
                role=d["role"], order_side=d["order_side"], token_id=d["token"], price=round(d["price"], 4),
-               size=round(d["size"], 4), action=action)
+               size=round(d["size"], 4), action=action, src=src)
     pi = past_info(d["token"], t)
     if pi:
         asset, tf, start, end, side = pi
@@ -429,11 +528,19 @@ def past_row(d: dict, ts: float | None, action: str, now: float) -> int | None:
     return storage.fchain_log(**row)
 
 
-async def check_recent(now: float | None = None) -> dict:
+def check_minutes(now: float) -> int:
+    """Первое подключение — CHAIN_CHECK_MIN мин; переподключение — только «дыра» без связи (+1 мин, не меньше 2)."""
+    full = max(0, int(settings.CHAIN_CHECK_MIN))
+    if not state["down_ts"]:
+        return full
+    return min(full, max(2, int((now - state["down_ts"]) // 60) + 2))
+
+
+async def check_recent(now: float | None = None, mins: int | None = None) -> dict:
     """🔎 При подключении: его события за CHAIN_CHECK_MIN мин тем же фильтром, что у подписки (eth_getLogs). Без ставок —
     видно, что ⛓ его сделки находит; что было до подключения — строки «🔎 до подключения»."""
     now = time.time() if now is None else now
-    mins = max(0, int(settings.CHAIN_CHECK_MIN))
+    mins = max(0, int(settings.CHAIN_CHECK_MIN) if mins is None else int(mins))
     res = {"ts": now, "min": mins, "found": 0, "last_ts": None, "error": ""}
     if not mins:
         return res
@@ -462,12 +569,16 @@ async def check_recent(now: float | None = None) -> dict:
 
 
 def _tally(txs: list[str], seen: dict) -> dict:
-    """Сколько его сделок из истории: поймала подписка / догнала проверка при подключении / пропущено / ещё не ясно."""
-    out = {"his": len(txs), "caught": 0, "filled": 0, "missed": 0, "open": 0}
+    """Сколько его сделок из истории: поймано живьём (подписка / ⚡ опрос) / догнала проверка при подключении /
+    пропущено / ещё не ясно."""
+    out = {"his": len(txs), "caught": 0, "by_poll": 0, "filled": 0, "missed": 0, "open": 0}
     for t in txs:
-        acts = seen.get(t, [])
-        if any(not a.startswith(PAST_MARKS) for a in acts):
+        rows = seen.get(t, [])
+        acts = [a for a, _src in rows]
+        live = [src for a, src in rows if not a.startswith(PAST_MARKS)]
+        if live:
             out["caught"] += 1
+            out["by_poll"] += SRC_SUB not in live
         elif any(a.startswith(CHECK_MARK) for a in acts):
             out["filled"] += 1
         elif any(a.startswith(MISS_MARK) for a in acts):
@@ -516,7 +627,7 @@ async def audit(now: float | None = None) -> dict:
             else:
                 why = "контракт в подписке — обрыв связи?"
             ts = log_ts(lg)
-            past_row(d, ts if ts is not None else when[tx], f"{MISS_MARK}: {why}", now)
+            past_row(d, ts if ts is not None else when[tx], f"{MISS_MARK}: {why}", now, SRC_AUDIT)
     res.update(_tally(txs, storage.fchain_by_tx(since - 3600)))
     if res["new"]:
         runtime_state.set("chain_found", ",".join([*str(_rs("chain_found") or "").split(","), *res["new"]]))
@@ -552,19 +663,132 @@ async def audit_loop() -> None:
             log.info("⛓ сверка: %s", exc)
 
 
+# ------------------------------------------------- ⚡ опрос (страховка) ----
+
+def zone() -> tuple[float, float]:
+    """Зона ставок ⛓ в секундах до конца 5-минутного окна (у 15m конец совпадает): [followc_to−1, followc_from+10]."""
+    return float(_rs("followc_to")) - 1.0, float(_rs("followc_from")) + 10.0
+
+
+def in_zone(now: float) -> bool:
+    lo, hi = zone()
+    return lo <= 300 - (now % 300) <= hi
+
+
+def zone_wait(now: float) -> float:
+    """Сколько секунд до начала следующей зоны (0 — уже в зоне)."""
+    lo, hi = zone()
+    t_left = 300 - (now % 300)
+    if t_left > hi:
+        return t_left - hi
+    return t_left + 300 - hi if t_left < lo else 0.0
+
+
+async def poll_once(now: float | None = None) -> int:
+    """Новые блоки тем же фильтром, что у подписки: один HTTP-запрос пакетом — номер блока + eth_getLogs «с прошлого
+    раза до последнего» (latest). Его события, которых ещё не было, — в работу."""
+    now = time.time() if now is None else now
+    last = _poll["last"]
+    if last is None:                                       # вход в зону: от свежего номера блока (newHeads / пульс)
+        est = state["block"] if state["block"] and now - state["block_ts"] < 20 else None
+        frm = (est if est is not None else _int(await rpc("eth_blockNumber", []))) - POLL_BACK
+    else:
+        frm = last - POLL_OVERLAP + 1
+    _poll["n"] += 1
+    _poll["ts"] = now
+    head_hex, logs = await rpc_batch([("eth_blockNumber", []),
+                                      ("eth_getLogs", [log_filter(fromBlock=hex(max(0, frm)), toBlock="latest")])])
+    _poll["last"] = _int(head_hex)
+    _poll["error"] = ""
+    found = 0
+    for lg in logs or []:
+        if await safe_on_log(lg, time.time(), SRC_POLL) is not None:
+            found += 1
+    _poll["found"] += found
+    return found
+
+
+async def poll_loop() -> None:
+    """В зоне ставок — опрос раз в CHAIN_POLL_SEC; вне зоны — ждём (запросов нет)."""
+    while True:
+        every = float(settings.CHAIN_POLL_SEC)
+        now = time.time()
+        if every <= 0 or not S.on("followc") or not (settings.POLYGON_WS_URL or settings.POLYGON_RPC_URL):
+            _poll["last"] = None
+            await asyncio.sleep(5)
+            continue
+        if not in_zone(now):
+            _poll["last"] = None
+            await asyncio.sleep(min(5.0, max(0.2, zone_wait(now))))
+            continue
+        try:
+            await poll_once(now)
+        except Exception as exc:  # noqa: BLE001
+            _poll["errors"] += 1
+            _poll["error"] = _poll["last_error"] = f"{exc}"[:150]
+            log.debug("⛓ опрос: %s", exc)
+        await asyncio.sleep(max(0.2, every - (time.time() - now)))
+
+
+async def _watch_sub(k: tuple, block_ts: float | None = None) -> None:
+    """Опрос нашёл его событие первым: подписка не принесла его за CHAIN_SUB_GRACE_SEC с — значит, заглохла. Не винить
+    подписку за события из блоков до неё (пока шло переподключение, их приносит только опрос) — иначе переподписка
+    плодила бы новые «дыры» и новые переподписки."""
+    sub_ts = state["sub_ts"]
+    await asyncio.sleep(max(1, int(settings.CHAIN_SUB_GRACE_SEC)))
+    if k in _sub_got or not state["connected"] or not state["sub"]:
+        return
+    if block_ts is None or not sub_ts or block_ts < sub_ts + 2 or state["sub_ts"] != sub_ts:
+        return                                             # событие старше подписки или она уже новая
+    state["sub_missed"] += 1
+    await resubscribe(f"подписка не принесла его сделку за {settings.CHAIN_SUB_GRACE_SEC} с (нашёл ⚡ опрос)")
+
+
+async def safe_on_log(lg: dict, now: float, src: str) -> int | None:
+    """on_log, но сбой на одном событии не рвёт соединение и не останавливает опрос — считается и пишется в лог."""
+    try:
+        return await on_log(lg, now, src)
+    except Exception as exc:  # noqa: BLE001
+        state["errors"] += 1
+        state["last_err"] = f"{type(exc).__name__}: {exc}"[:200]
+        log.exception("⛓ событие (%s): %s", src, exc)
+        return None
+
+
 # -------------------------------------------------------------- связь ----
 
 async def _heartbeat(ws) -> None:
-    """Раз в CHAIN_HEARTBEAT_SEC — номер блока (видно, что связь жива); долго тишина — закрыть, цикл переподключится."""
+    """Раз в CHAIN_HEARTBEAT_SEC — номер блока (видно, что связь жива); долго тишина или новые блоки по подписке не
+    идут — закрыть, цикл переподключится и подпишется заново."""
     i = HB_ID0
     while True:
         await ws.send(json.dumps({"jsonrpc": "2.0", "id": i, "method": "eth_blockNumber", "params": []}))
         i += 1
         await asyncio.sleep(max(1, settings.CHAIN_HEARTBEAT_SEC))
-        if time.time() - state["last_msg"] > settings.CHAIN_STALE_SEC:
+        now = time.time()
+        if now - state["last_msg"] > settings.CHAIN_STALE_SEC:
             state["error"] = f"узел молчит дольше {settings.CHAIN_STALE_SEC} с — переподключаюсь"
             await ws.close()
             return
+        stale = int(settings.CHAIN_HEAD_STALE_SEC)
+        if stale > 0 and state["heads_sub"] and now - state["head_ts"] > stale:
+            state["head_stale"] += 1
+            state["error"] = f"новые блоки по подписке не идут {stale} с — подписка заглохла, переподключаюсь"
+            await ws.close()
+            return
+        every = int(settings.CHAIN_RESUB_SEC)
+        if every > 0 and state["sub"] and now - state["sub_ts"] > every:
+            await refresh_sub(ws)
+
+
+async def refresh_sub(ws) -> None:
+    """Новая подписка на том же соединении, затем снять старую: узел обрабатывает по порядку — разрыва нет."""
+    old = state["sub"]
+    state["sub_ts"] = time.time()
+    state["refreshes"] += 1
+    await ws.send(json.dumps(sub_request()))
+    if old:
+        await ws.send(json.dumps({"jsonrpc": "2.0", "id": UNSUB_ID, "method": "eth_unsubscribe", "params": [old]}))
 
 
 async def handle_message(raw) -> None:
@@ -577,15 +801,26 @@ async def handle_message(raw) -> None:
     if not isinstance(msg, dict):
         return
     if msg.get("method") == "eth_subscription":
-        res = (msg.get("params") or {}).get("result")
-        if isinstance(res, dict):
-            await on_log(res, now)
+        p = msg.get("params") or {}
+        res = p.get("result")
+        if state["heads_sub"] and p.get("subscription") == state["heads_sub"]:
+            _on_head(res, now)
+        elif isinstance(res, dict):
+            await safe_on_log(res, now, SRC_SUB)
         return
     mid = msg.get("id")
     if mid == SUB_ID:
         if msg.get("error"):
             raise RuntimeError(f"узел не принял подписку: {msg['error']}")
-        state["sub"] = msg.get("result")
+        state["sub"], state["sub_ts"] = msg.get("result"), now
+        return
+    if mid == UNSUB_ID:
+        return
+    if mid == HEADS_ID:
+        if msg.get("error"):
+            state["heads_sub"], state["heads_err"] = None, f"{msg['error']}"[:150]
+        else:
+            state["heads_sub"], state["heads_err"], state["head_ts"] = msg.get("result"), "", now
         return
     if isinstance(mid, int) and mid >= HB_ID0 and msg.get("result"):
         try:
@@ -595,9 +830,19 @@ async def handle_message(raw) -> None:
             pass
 
 
+def _on_head(res, now: float) -> None:
+    """Новый блок по подписке newHeads: подписки на этом соединении живы."""
+    state["head_ts"] = now
+    try:
+        state["block"] = _int((res or {}).get("number"))
+        state["block_ts"] = now
+    except (TypeError, ValueError, AttributeError):
+        pass
+
+
 async def run_forever() -> None:
     book_stream.add_trade_listener(on_ws_trade)
-    await asyncio.gather(_ws_loop(), audit_loop())
+    await asyncio.gather(_ws_loop(), audit_loop(), poll_loop())
 
 
 async def _ws_loop() -> None:
@@ -611,13 +856,16 @@ async def _ws_loop() -> None:
         try:
             async with websockets.connect(url, ping_interval=20, ping_timeout=20, max_size=2 ** 22,
                                           open_timeout=15) as ws:
-                state.update(connected=True, since=time.time(), last_msg=time.time(), error="")
+                state.update(connected=True, since=time.time(), last_msg=time.time(), error="", sub=None,
+                             heads_sub=None, heads_err="", head_ts=time.time())
                 state["run_since"] = state["run_since"] or state["since"]
                 _conn["ws"] = ws
                 await ws.send(json.dumps(sub_request()))
+                if int(settings.CHAIN_HEAD_STALE_SEC) > 0:
+                    await ws.send(json.dumps(heads_request()))
                 backoff = 1.0
                 hb = asyncio.create_task(_heartbeat(ws))
-                S._spawn(check_recent())
+                S._spawn(check_recent(mins=check_minutes(time.time())))
                 try:
                     async for raw in ws:
                         await handle_message(raw)
@@ -626,6 +874,7 @@ async def _ws_loop() -> None:
                 finally:
                     hb.cancel()
                     _conn["ws"] = None
+                    state["down_ts"] = time.time()
         except asyncio.CancelledError:
             raise
         except Exception as exc:  # noqa: BLE001
@@ -656,9 +905,40 @@ def status_line(now: float | None = None) -> str:
     if state["connected"]:
         blk = (f", блок {state['block']} ({now - state['block_ts']:.0f} с назад)" if state["block"] else "")
         sub = "" if state["sub"] else ", подписка ждёт ответа узла"
-        return f"⛓ Узел Polygon: {url} — ✅ на связи{blk}{sub}"
+        quiet = now - state["head_ts"]
+        heads = (f", ⚠️ новые блоки по подписке не идут {quiet:.0f} с" if state["heads_sub"] and quiet > 10 else "")
+        return f"⛓ Узел Polygon: {url} — ✅ на связи{blk}{sub}{heads}"
     err = f": {state['error']}" if state["error"] else ""
     return f"⛓ Узел Polygon: {url} — ❌ нет связи{err} (переподключений {state['reconnects']})"
+
+
+def poll_line() -> str:
+    every = float(settings.CHAIN_POLL_SEC)
+    if every <= 0:
+        return "⚡ Опрос узла выключен (CHAIN_POLL_SEC=0) — только подписка"
+    lo, hi = zone()
+    out = f"⚡ Опрос узла (страховка подписки): раз в {every:g} с за {hi:.0f}–{max(0.0, lo):.0f} с до конца окна"
+    if _poll["n"]:
+        out += f"; опросов {_poll['n']}, первым нашёл его событий: {state['first_poll']}"
+    if _poll["errors"]:
+        out += f"; ошибок {_poll['errors']}" + (f" (последняя: {_poll['last_error']})" if _poll["last_error"] else "")
+    return out
+
+
+def guard_line() -> str | None:
+    """🩺 Что делали страховки: переподписки, переподключения, сбои разбора."""
+    parts = []
+    if state["sub_missed"]:
+        parts.append(f"подписка молчала, а опрос нашёл — переподписок {state['sub_missed']}")
+    if state["head_stale"]:
+        parts.append(f"новые блоки не шли — переподключений {state['head_stale']}")
+    if state["refreshes"]:
+        parts.append(f"плановых обновлений подписки {state['refreshes']}")
+    if state["heads_err"]:
+        parts.append(f"узел не дал подписку на новые блоки: {state['heads_err']}")
+    if state["errors"]:
+        parts.append(f"❗ ошибок разбора событий {state['errors']} (последняя: {state['last_err']})")
+    return "🩺 " + "; ".join(parts) if parts else None
 
 
 def contracts_line() -> str:
@@ -701,7 +981,10 @@ def audit_line(now: float | None = None) -> str | None:
         err = follow.api.get("error") or ""
         return f"{head}: " + (f"история сделок не грузится — {err}" if err else
                               "его сделок в истории с подключения пока нет")
-    parts = [f"подписка поймала {a['caught']}"]
+    caught = f"поймано живьём {a['caught']}"
+    if a.get("by_poll"):
+        caught += f" (первым — ⚡ опрос: {a['by_poll']})"
+    parts = [caught]
     if a["filled"]:
         parts.append(f"догнала проверка при подключении {a['filled']}")
     if a["missed"]:
@@ -718,25 +1001,41 @@ def _past(r: dict) -> bool:
     return str(r.get("action") or "").startswith(PAST_MARKS)
 
 
+def _med(xs) -> float:
+    xs = sorted(xs)
+    return xs[len(xs) // 2]
+
+
 def lines(since_ts: float = 0, until_ts: float | None = None) -> list[str]:
     now = time.time()
     rows = storage.fchain_rows(since_ts, until_ts)
     out = [status_line(now)]
     if until_ts is None:                                   # экран ⛓ (в дневном итоге — только цифры)
-        out.append(contracts_line())
-        out += [x for x in (check_line(now), audit_line(now)) if x]
+        out.append(poll_line())
+        out += [x for x in (guard_line(), contracts_line(), check_line(now), audit_line(now)) if x]
     live = [r for r in rows if not _past(r)]
     past = [r for r in rows if _past(r)]
     if not live:
-        out.append("Его сделок по подписке пока нет" + (" (с запуска)" if not since_ts else ""))
+        out.append("Его сделок живьём пока нет" + (" (с запуска)" if not since_ts else ""))
     else:
         buys = [r for r in live if r["order_side"] == "BUY" and r["asset"]]
         bets = [r for r in live if r["action"] == "ставка"]
-        out.append(f"Его сделок из блокчейна: {len(live)} (покупок в окнах ⛓: {len(buys)}), ставок ⛓: {len(bets)}")
-        late = sorted(r["ts"] - r["block_ts"] for r in live if r["block_ts"])
+        out.append(f"Его сделок из блокчейна живьём: {len(live)} (покупок в окнах ⛓: {len(buys)}), ставок ⛓: "
+                   f"{len(bets)}")
+        n_poll = sum(1 for r in live if r["src"] == SRC_POLL)
+        if n_poll:
+            out.append(f"Первым принёс: подписка — {len(live) - n_poll}, ⚡ опрос — {n_poll}")
+        if until_ts is None:
+            if state["poll_lead"]:
+                out.append(f"Подписка приносила позже опроса на {_med(state['poll_lead']):.1f} с (медиана, раз: "
+                           f"{len(state['poll_lead'])})")
+            if state["sub_lead"]:
+                out.append(f"Опрос находил позже подписки на {_med(state['sub_lead']):.1f} с (медиана, раз: "
+                           f"{len(state['sub_lead'])})")
+        late = [r["ts"] - r["block_ts"] for r in live if r["block_ts"]]
         if late:
-            out.append(f"Приходят через {late[len(late) // 2]:.1f} с после блока (медиана, событий: {len(late)}; время "
-                       f"блока — с точностью до секунды)")
+            out.append(f"Приходят через {_med(late):.1f} с после блока (медиана, событий: {len(late)}; время блока — с "
+                       f"точностью до секунды)")
         lags = sorted(r["ws_lag"] for r in live if r["ws_lag"] is not None)
         if lags:
             out.append(f"Позже потока биржи: медиана {lags[len(lags) // 2]:.1f} с, у 90% — до "
@@ -753,6 +1052,6 @@ def lines(since_ts: float = 0, until_ts: float | None = None) -> list[str]:
     if past:
         n_chk = sum(1 for r in past if str(r["action"]).startswith(CHECK_MARK))
         n_miss = len(past) - n_chk
-        out.append(f"Не по подписке (без ставок): нашла проверка при подключении — {n_chk}"
-                   + (f", ❗ пропущено подпиской (нашла сверка) — {n_miss}" if n_miss else ""))
+        out.append(f"Не живьём (без ставок): нашла проверка при подключении — {n_chk}"
+                   + (f", ❗ пропущено (нашла сверка) — {n_miss}" if n_miss else ""))
     return out
