@@ -61,6 +61,10 @@ class Settings:
     IMP_TO_SEC: int = _get_int("IMP_TO_SEC", 60)             # … до
     IMP_MIN_PRICE: float = _get_float("IMP_MIN_PRICE", 0.55)
     IMP_MAX_PRICE: float = _get_float("IMP_MAX_PRICE", 0.72)
+    # Потолок цены для РЕАЛЬНЫХ ставок ⚡ (v3.3.5); тест ставит по всему диапазону IMP_MIN–IMP_MAX_PRICE, чтобы было видно,
+    # стоит ли поднимать потолок. Тест 10–15.12: до 0.70 — 47 ставок, 85% выигрышей (для нуля нужно 64%), +33% на
+    # ставку; 0.71–0.72 — 22 ставки, 77% (нужно 72%), +7%, 5 из 12 проигрышей.
+    IMP_LIVE_MAX_PRICE: float = _get_float("IMP_LIVE_MAX_PRICE", 0.70)
     IMP_MIN_ATR: float = _get_float("IMP_MIN_ATR", 1.5)       # отрыв от страйка, ATR
     IMP_MOM_PCT: float = _get_float("IMP_MOM_PCT", 0.03)      # ход за IMP_MOM_SEC в сторону ставки, %
     IMP_MOM_SEC: int = _get_int("IMP_MOM_SEC", 20)
