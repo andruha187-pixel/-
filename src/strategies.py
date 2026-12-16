@@ -217,9 +217,11 @@ def rule_text(p: str) -> str:
                 + ("; по BTC и быстрые цены бирж дают запас не ниже порога" if _rs("safe_fast") else "")
                 + f"; до {_rs('safe_tries')} ордеров за окно")
     if p == "imp":
+        cap = live_cap("imp")
         return (f"за {mmss(_rs('imp_from'))}–{mmss(_rs('imp_to'))} до конца: отрыв ≥{_rs('imp_atr'):g} ATR, ход за "
                 f"{settings.IMP_MOM_SEC} с ≥{_rs('imp_mom'):g}% в ту же сторону, ведущая сторона "
-                f"{_rs('imp_pmin'):.2f}–{_rs('imp_pmax'):.2f}")
+                f"{_rs('imp_pmin'):.2f}–{_rs('imp_pmax'):.2f}"
+                + (f"; реальные — только до {cap:.2f}" if cap < float(_rs("imp_pmax")) - 1e-9 else ""))
     if p == "ethv":
         return (f"за {_rs('ethv_from')}–{_rs('ethv_to')} с до конца: лидер ETH по формуле Polymarket стоит "
                 f"{_rs('ethv_pmin'):.2f}–{_rs('ethv_pmax'):.2f}, а по архиву при таком запасе Z и времени до конца "
@@ -512,6 +514,19 @@ def _cap(p: str, ask: float) -> float:
     return round(min(ask + PRICE_SLIP, price_range(p)[1]), 2)
 
 
+def live_cap(p: str) -> float:
+    """Потолок цены реальной ставки. У ⚡ — свой (imp_live_pmax): тест ставит по всему диапазону «💲 Цена», реал — только
+    до потолка, так что по тесту видно, стоит ли его поднимать (v3.3.5)."""
+    hi = price_range(p)[1]
+    if p == "imp":
+        return min(hi, float(_rs("imp_live_pmax")))
+    return hi
+
+
+def above_live(p: str, ask) -> bool:
+    return ask is not None and float(ask) > live_cap(p) + 1e-9
+
+
 def _task_done(task: asyncio.Task) -> None:
     _tasks.discard(task)
     if not task.cancelled() and task.exception() is not None:
@@ -539,6 +554,10 @@ def _enter(p: str, asset: str, tf: str, start: int, end: int, slug: str, info: d
         _why_last[key] = "мало объёма в стакане"
         return 0
     _done[key] = True
+    over = above_live(p, ask)
+    note = info.get("note") or ""
+    if over:
+        note = (note + "; " if note else "") + f"выше потолка реала {live_cap(p):.2f} — только тест"
     base = dict(ts=int(now), strategy=p, asset=asset, tf=tf, start_ts=start, end_ts=end, slug=slug,
                 side=info["side"], token_id=info["token"], t_left=round(info["t_left"], 1),
                 price_now=info.get("price_now"), strike=info.get("strike"),
@@ -548,11 +567,13 @@ def _enter(p: str, asset: str, tf: str, start: int, end: int, slug: str, info: d
                 z=round(info["z"], 3) if info.get("z") is not None else None)
     tid = storage.trade_log(**base, price=price, size_usdc=spent, shares=round(spent / price, 4),
                             fee_usdc=fee_for(asset, tf, spent, price), dry_run=1, status="DRY",
-                            note=(info.get("note") or "")[:300] or None)
+                            note=note[:300] or None)
     if on(p) and live(p) and not storage.trade_exists(p, asset, start, dry_run=False):
         why = live_blocked(now)
+        if why is None and over:
+            why = f"цена {ask:.2f} выше потолка реала {live_cap(p):.2f} — ставка только в тесте"
         if why is None:
-            _spawn(_enter_live(p, asset, tf, start, end, info, base, cap, usdc, now))
+            _spawn(_enter_live(p, asset, tf, start, end, info, base, min(cap, live_cap(p)), usdc, now))
         else:
             _live_note[p].update(why=why, ts=now)
     return 1 if tid else 0
@@ -667,7 +688,11 @@ async def _enter_live(p: str, asset: str, tf: str, start: int, end: int, info: d
                 await asyncio.sleep(LIVE_RETRY_SEC)
                 continue
             cur_ask = again["ask"]
-            cur_cap = _cap(p, cur_ask)
+            if above_live(p, cur_ask):
+                last = f"цена {cur_ask:.2f} выше потолка реала {live_cap(p):.2f}"
+                await asyncio.sleep(LIVE_RETRY_SEC)
+                continue
+            cur_cap = min(_cap(p, cur_ask), live_cap(p))
         left = round(usdc - spent, 2)
         if left < max(1.0, round(MIN_ORDER_SHARES * cur_cap + 0.01, 2)):
             break
@@ -1748,6 +1773,27 @@ def trade_stats(since_ts: int = 0, live_only: bool = False, p: str | None = None
                 until_ts: int | None = None) -> dict:
     rows = [t for t in storage.trades_since(since_ts, p) if bool(t["dry_run"]) != live_only
             and (asset is None or t["asset"] == asset) and (until_ts is None or t["ts"] < until_ts)]
+    return _stats(rows)
+
+
+def live_cap_lines(p: str) -> list[str]:
+    """⚡: тест до потолка реала и выше него — по второй строке видно, стоит ли поднять потолок реала."""
+    if p != "imp":
+        return []
+    cap, hi = live_cap(p), price_range(p)[1]
+    head = f"Потолок цены реальных ставок: {cap:.2f}" + (" (как у теста)" if cap >= hi - 1e-9 else
+                                                         f" (тест ставит до {hi:.2f})")
+    rows = [t for t in storage.trades_since(0, p) if t["dry_run"]]
+    ask = lambda t: t["ask"] if t.get("ask") is not None else t["price"]  # noqa: E731
+    below = [t for t in rows if ask(t) is not None and ask(t) <= cap + 1e-9]
+    above = [t for t in rows if ask(t) is not None and ask(t) > cap + 1e-9]
+    if not above and cap >= hi - 1e-9:
+        return [head]
+    return [head, stats_line(f"Тест до {cap:.2f}", _stats(below)),
+            stats_line(f"Тест выше {cap:.2f} (реал их пропускает)", _stats(above))]
+
+
+def _stats(rows: list) -> dict:
     bets = [t for t in rows if _is_buy(t)]
     settled = [t for t in bets if t["outcome"]]
     wins = sum(1 for t in settled if t["outcome"] == t["side"])

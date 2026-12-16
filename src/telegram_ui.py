@@ -180,7 +180,7 @@ def confirm_live_text() -> str:
 # ---------------------------------------------------------- стратегия ----
 
 PARAMS = {
-    "imp": (("win", "⏱ Окно"), ("price", "💲 Цена"), ("atr", "📏 ATR"), ("mom", "🚀 Ход")),
+    "imp": (("win", "⏱ Окно"), ("price", "💲 Цена"), ("live", "💰 Реал до"), ("atr", "📏 ATR"), ("mom", "🚀 Ход")),
     "ethv": (("win", "⏱ Окно"), ("price", "💲 Цена"), ("edge", "📏 Перекос")),
     "ethc": (("win", "⏱ Окно"), ("pmax", "💲 Цена до"), ("cross", "📏 Отрыв %"), ("lag", "📉 Отставание")),
     "lock": (("win", "⏱ Окно"), ("price", "💲 Цена"), ("gap", "📏 Зазор"), ("tries", "🔁 Попытки")),
@@ -194,6 +194,9 @@ PARAMS_PER_ROW = 4
 PROMPTS = {
     ("imp", "win"): "✏️ Участок входа ⚡ — секунд до конца окна 5m: «3:40-1:00» или «220-60».",
     ("imp", "price"): "✏️ Цена ведущей стороны ⚡: «0.55-0.72». На архиве выше 0.72 рынок оценивает ход честно.",
+    ("imp", "live"): "✏️ Потолок цены для реальных ставок ⚡ — например «0.70». Тест всё равно ставит по всему диапазону "
+                     "«💲 Цена», и на экране ⚡ видно, как идут ставки выше потолка: если хорошо — потолок можно поднять. "
+                     "«нет» — реальные как тест.",
     ("imp", "atr"): "✏️ Отрыв от страйка ⚡, ATR — например «1.5» (0 — без условия).",
     ("imp", "mom"): "✏️ Ход цены за 20 с в сторону ставки ⚡, % — например «0.03» (0 — без условия).",
     ("ethv", "win"): "✏️ Участок входа 🎯 — секунд до конца окна: «30-6» (на архиве плюс именно здесь; раньше 30 с — "
@@ -271,6 +274,8 @@ def _current(p: str, kind: str) -> str:
     return {
         ("imp", "win"): f"{S.mmss(g('imp_from'))}–{S.mmss(g('imp_to'))}",
         ("imp", "price"): f"{g('imp_pmin'):.2f}–{g('imp_pmax'):.2f}",
+        ("imp", "live"): (f"{S.live_cap('imp'):.2f}" + (" (как тест)" if S.live_cap("imp") >= g("imp_pmax") - 1e-9 else
+                                                         f" (тест — до {g('imp_pmax'):.2f})")),
         ("imp", "atr"): f"{g('imp_atr'):g}", ("imp", "mom"): f"{g('imp_mom'):g}%",
         ("ethv", "win"): f"{g('ethv_from')}–{g('ethv_to')} с", ("ethv", "price"): f"{g('ethv_pmin'):.2f}–{g('ethv_pmax'):.2f}",
         ("ethv", "edge"): f"{g('ethv_edge'):.2f}",
@@ -338,6 +343,8 @@ def strat_text(p: str, head: str = "") -> str:
         from src import follow
         lines.append("Размеры почерка: " + _follow_sizes())
         lines += follow.lines()
+    if p == "imp":
+        lines += S.live_cap_lines(p)
     if p == "followc":
         from src import chain_follow
         lines += chain_follow.lines()
@@ -688,6 +695,19 @@ def apply_input(p: str, kind: str, text: str) -> str:
         rs.set(f"{p}_pmin", a)
         rs.set(f"{p}_pmax", b)
         return f"✅ Цена {S.META[p]['short']}: {a:.2f}–{b:.2f}."
+    if p == "imp" and kind == "live":
+        low = (text or "").strip().lower()
+        if any(low.startswith(w) for w in ("нет", "как тест", "выкл", "off", "no")):
+            rs.set("imp_live_pmax", rs.PRICE_LIMITS[1])
+        else:
+            v = parse_number(low.replace(",", "."), 0.05, 99, allow_off=False)
+            v = v / 100 if v > 1 else v                          # «70» — в центах
+            if not rs.PRICE_LIMITS[0] <= v <= rs.PRICE_LIMITS[1]:
+                raise ValueError(f"{v:g} — вне пределов {rs.PRICE_LIMITS[0]:g}–{rs.PRICE_LIMITS[1]:g}")
+            rs.set("imp_live_pmax", v)
+        cap = S.live_cap("imp")
+        return ("✅ ⚡ реальные: " + (f"только до {cap:.2f}, тест — до {rs.get('imp_pmax'):.2f}."
+                                      if cap < rs.get("imp_pmax") - 1e-9 else "по тому же диапазону, что и тест."))
     if p == "imp" and kind == "atr":
         rs.set("imp_atr", parse_number(text.replace("ATR", "").replace("atr", ""), 0, 20))
         return f"✅ Отрыв ⚡: ≥{rs.get('imp_atr'):g} ATR."

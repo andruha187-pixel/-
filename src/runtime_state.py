@@ -141,6 +141,7 @@ _DEFAULTS = {
     "imp_to": _sec(5, 290)(min(settings.IMP_FROM_SEC, settings.IMP_TO_SEC)),
     "imp_pmin": _price(min(settings.IMP_MIN_PRICE, settings.IMP_MAX_PRICE)),
     "imp_pmax": _price(max(settings.IMP_MIN_PRICE, settings.IMP_MAX_PRICE)),
+    "imp_live_pmax": _price(settings.IMP_LIVE_MAX_PRICE),       # ⚡: потолок цены реальных ставок (тест — до imp_pmax)
     "imp_atr": _nonneg(settings.IMP_MIN_ATR),
     "imp_mom": _nonneg(settings.IMP_MOM_PCT),
     **_strat_defaults("lock", settings.LOCK_ON, settings.LOCK_LIVE, settings.LOCK_COINS, settings.LOCK_STAKE_USDC,
@@ -204,7 +205,7 @@ _CASTERS = {
     "dry_run": _bool, "stop": _nonneg, "bank_manual": _nonneg, "last_report_day": lambda v: int(float(v)),
     "safe_long": _coins_csv, "safe_rules": _zrules_csv, "safe_to": _sec(2, 30), "safe_pmin": _price,
     "safe_pmax": _price, "safe_fast": _bool, "safe_tries": _sec(1, 10),
-    "imp_from": _sec(10, 295), "imp_to": _sec(5, 290), "imp_pmin": _price, "imp_pmax": _price,
+    "imp_from": _sec(10, 295), "imp_to": _sec(5, 290), "imp_pmin": _price, "imp_pmax": _price, "imp_live_pmax": _price,
     "imp_atr": _nonneg, "imp_mom": _nonneg,
     "lock_from": _sec(3, 60), "lock_to": _sec(2, 59), "lock_pmin": _price, "lock_pmax": _price, "lock_gap": _nonneg,
     "lock_tries": _sec(1, 5),
