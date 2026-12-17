@@ -12,9 +12,10 @@
 🎯 Недооценка ETH 5m (ethv, только тест) — за ethv_from–ethv_to с до конца лидер ETH по формуле Polymarket стоит
    ethv_pmin–ethv_pmax, а по архиву при таком запасе Z и времени до конца он выигрывает чаще (таблица src/eth_tables.py)
    на ≥ ethv_edge — покупаем лидера. Архив, вне выборки: ~15 ставок в день, выигрыш 86% при цене 0.83, +3.2%.
-🏃 Погоня ETH 5m (ethc, только тест; идея открытого бота doge-8) — за ethc_from–ethc_to с до конца прогноз итоговой
-   средней ETH пересёк ±ethc_cross % от страйка, а цена этой стороны ≤ ethc_pmax и ниже её «обычной» цены при таком
+🏃 Погоня 5m (ethc; идея открытого бота doge-8) — за ethc_from–ethc_to с до конца прогноз итоговой
+   средней (ETH, с v3.3.8 и BTC — своя таблица «обычной» цены) пересёк ±ethc_cross % от страйка, а цена этой стороны ≤ ethc_pmax и ниже её «обычной» цены при таком
    отрыве (медиана по архиву) на ≥ ethc_lag — покупаем. Архив, вне выборки: ~2 ставки в день, 60% при цене 0.56.
+   v3.3.9 — 🧪 второй порог ±ethc_cross2 % (по умолчанию 0.04) только в тесте, отдельной стратегией ethc2 в базе.
    v3.3.7 — быстрый вход, как у ⚡: проверка каждые ETHC_POLL_MS мс и по каждому изменению стакана (пересечение — против
    отрыва ~1 с назад), 🏃 Догон до «💲 Цена до», готовые ордера, журнал попыток (lock_attempts, strategy = ethc).
 ↩️ Откат и 🕓 Фаворит 4h убраны 12.12 (META оставлены — старые ставки в истории и файлах подписаны).
@@ -66,7 +67,7 @@ META = {
     "followc15": {"name": "⛓ След-блокчейн 15m", "short": "⛓ След-чейн 15m", "tf": "15m"},
     "safe": {"name": "🛡 Сейф 5m", "short": "🛡 Сейф", "tf": "5m"},
     "ethv": {"name": "🎯 Недооценка ETH 5m", "short": "🎯 Недооценка ETH", "tf": "5m"},
-    "ethc": {"name": "🏃 Погоня ETH 5m", "short": "🏃 Погоня ETH", "tf": "5m"},
+    "ethc": {"name": "🏃 Погоня 5m", "short": "🏃 Погоня", "tf": "5m"},      # v3.3.8: ETH и BTC
 }
 ORDER = ("safe", "imp", "lock", "follow", "followc", "ethv", "ethc")
 MIN_ORDER_SHARES = 5.0        # меньше 5 акций биржа ордер не берёт
@@ -125,6 +126,7 @@ def reset() -> None:
         _fast_warm[k] = 0.0
     _ethc_prev.clear()
     _ethc_hist.clear()
+    _ethc_last.clear()
     presign.reset()
     _done.clear()
     _why_last.clear()
@@ -236,7 +238,7 @@ def rule_text(p: str) -> str:
                 f"{_rs('ethv_pmin'):.2f}–{_rs('ethv_pmax'):.2f}, а по архиву при таком запасе Z и времени до конца "
                 f"выигрывает чаще, чем стоит, на ≥{_rs('ethv_edge'):.2f} → покупаем лидера; одна ставка на окно")
     if p == "ethc":
-        return (f"за {_rs('ethc_from')}–{_rs('ethc_to')} с до конца прогноз итоговой средней ETH пересёк "
+        return (f"за {_rs('ethc_from')}–{_rs('ethc_to')} с до конца прогноз итоговой средней пересёк "
                 f"±{_rs('ethc_cross'):g}% от страйка, а цена этой стороны ≤{_rs('ethc_pmax'):.2f} и дешевле её "
                 f"обычной цены при таком отрыве на ≥{_rs('ethc_lag'):.2f} → покупаем её; одна ставка на окно")
     if p == "follow":
@@ -436,6 +438,8 @@ def eval_ethv(w, now: float) -> tuple[bool, dict]:
 
 _ethc_prev: dict = {}          # 🏃 (монета, старт окна) → отрыв прогноза от страйка на прошлой проверке, %
 _ethc_hist: dict = {}          # 🏃 (монета, старт окна) → [(время, отрыв %)] за последние секунды (v3.3.7)
+_ethc_last: dict = {}          # 🏃 (монета, старт окна) → (время, отрыв ~1 с назад, отрыв сейчас, подробности) — для 🧪 2-го порога
+ALT = "ethc2"                  # 🏃 второй порог (v3.3.9): только тест, ставки — отдельная «стратегия» в базе
 ETHC_REF_SEC = 0.9             # пересечение — против отрыва не новее 0.9 с: как при проверке раз в секунду (так её и
                                # проверяли на архиве), только замечаем сразу, а не до 1 с спустя
 ETHC_HIST_SEC = 5.0
@@ -458,7 +462,7 @@ def _ethc_ref(key: tuple, now: float, dev: float) -> float | None:
 def _ethc_check(w, now: float, side: str, dev: float, info: dict) -> tuple[bool, dict]:
     """🏃: цена стороны side ≤ ethc_pmax и дешевле её «обычной» цены при отрыве dev на ≥ ethc_lag."""
     from src import eth_tables
-    usual_up = eth_tables.chase_usual_up(info["t_left"], dev)
+    usual_up = eth_tables.chase_usual_up(info["t_left"], dev, w.asset)
     if usual_up is None:
         return False, dict(info, why="нет «обычной» цены для такого отрыва")
     token = w.up if side == "UP" else w.down
@@ -479,7 +483,7 @@ def _ethc_check(w, now: float, side: str, dev: float, info: dict) -> tuple[bool,
 
 
 def eval_ethc(w, now: float, track_only: bool = False) -> tuple[bool, dict]:
-    """🏃 Погоня ETH: в момент, когда прогноз итоговой средней пересёк ±ethc_cross % от страйка (между двумя проверками),
+    """🏃 Погоня: в момент, когда прогноз итоговой средней пересёк ±ethc_cross % от страйка (между двумя проверками),
     рынок ещё не догнал — цена этой стороны ниже обычной на ≥ ethc_lag. track_only — только запомнить отрыв (до участка)."""
     info = {"t_left": w.end - now}
     st, why = lock_state(w.asset, w.start, w.end, now)
@@ -494,6 +498,8 @@ def eval_ethc(w, now: float, track_only: bool = False) -> tuple[bool, dict]:
         for k in sorted(_ethc_prev, key=lambda k: k[1])[:100]:
             _ethc_prev.pop(k, None)
             _ethc_hist.pop(k, None)
+            _ethc_last.pop(k, None)
+    _ethc_last[key] = (now, prev, dev, dict(info))
     if track_only:
         return False, dict(info, why="ещё рано")
     thr = float(_rs("ethc_cross"))
@@ -506,6 +512,68 @@ def eval_ethc(w, now: float, track_only: bool = False) -> tuple[bool, dict]:
     else:
         return False, dict(info, why=f"отрыв не пересекал ±{thr:g}%")
     return _ethc_check(w, now, side, dev, info)
+
+
+def alt_on() -> bool:
+    return float(_rs("ethc_cross2") or 0) > 0
+
+
+def ethc_alt(w, now: float) -> int:
+    """🧪 Второй порог 🏃 (v3.3.9): то же правило, но пересечение ±ethc_cross2 % (по умолчанию 0.04) — только тест,
+    ставки пишутся отдельной стратегией ethc2 и не мешают основной (у каждой — своя «одна ставка на окно»). Берёт срез
+    отрыва, который только что посчитала eval_ethc в этот же момент."""
+    thr = float(_rs("ethc_cross2") or 0)
+    if thr <= 0:
+        return 0
+    key = (ALT, w.asset, w.start)
+    if _check_done(key):
+        return 0
+    last = _ethc_last.get((w.asset, w.start))
+    if not last or abs(last[0] - now) > 1e-6:
+        return 0
+    _t, prev, dev, base_info = last
+    t_left = w.end - now
+    if prev is None or not (float(_rs("ethc_to")) - 1e-9 <= t_left <= float(_rs("ethc_from")) + 1e-9):
+        return 0
+    if prev <= thr < dev:
+        side = "UP"
+    elif prev >= -thr > dev:
+        side = "DOWN"
+    else:
+        return 0
+    ok, info = _ethc_check(w, now, side, dev, dict(base_info))
+    if not ok:
+        return 0
+    ask = info["ask"]
+    cap = round(min(ask + PRICE_SLIP, float(_rs("ethc_pmax"))), 2)
+    usdc = order_usdc("ethc", cap)
+    price, spent = dry_fill(info["token"], cap, usdc)
+    if price is None or spent < MIN_TRADE_USDC:
+        return 0
+    _done[key] = True
+    note = info.get("note", "").replace(f"±{_rs('ethc_cross'):g}%", f"±{thr:g}% (2-й порог, только тест)")
+    tid = storage.trade_log(ts=int(now), strategy=ALT, asset=w.asset, tf="5m", start_ts=w.start, end_ts=w.end,
+                            slug=w.slug, side=side, token_id=info["token"], t_left=round(t_left, 1),
+                            price_now=info.get("price_now"), strike=info.get("strike"),
+                            dist_pct=round(dev, 4), ask=ask, price=price, size_usdc=spent,
+                            shares=round(spent / price, 4), fee_usdc=fee_for(w.asset, "5m", spent, price), dry_run=1,
+                            status="DRY", note=note[:300] or None)
+    return 1 if tid else 0
+
+
+def alt_lines(since_ts: int = 0) -> list[str]:
+    """🏃 экран: тест основного порога против 🧪 второго — по монетам."""
+    if not alt_on() and not storage.trades_since(since_ts, ALT):
+        return []
+    out = [f"🧪 Сравнение порогов (тест): основной ±{_rs('ethc_cross'):g}% против второго "
+           + (f"±{_rs('ethc_cross2'):g}%" if alt_on() else "(выключен)")]
+    for p, label in (("ethc", f"±{_rs('ethc_cross'):g}%"), (ALT, f"±{_rs('ethc_cross2'):g}%" if alt_on() else "2-й")):
+        out.append("  " + stats_line(label, trade_stats(since_ts, False, p)))
+        for a in coins("ethc"):
+            st = trade_stats(since_ts, False, p, asset=a)
+            if st["bets"]:
+                out.append("    " + stats_line(a.upper(), st))
+    return out
 
 
 def eval_ethc_hold(w, now: float, side: str) -> tuple[bool, dict]:
@@ -598,7 +666,7 @@ def _enter(p: str, asset: str, tf: str, start: int, end: int, slug: str, info: d
                             note=note[:300] or None)
     if p in FAST:
         _log_dry_attempt(p, asset, start, info, live_cap(p), usdc, price, spent)
-    if on(p) and live(p) and not storage.trade_exists(p, asset, start, dry_run=False):
+    if on(p) and live(p) and live_coin_ok(p, asset) and not storage.trade_exists(p, asset, start, dry_run=False):
         why = live_blocked(now)
         if why is None and over:
             why = f"цена {ask:.2f} выше потолка реала {live_cap(p):.2f} — ставка только в тесте"
@@ -614,6 +682,17 @@ def _enter(p: str, asset: str, tf: str, start: int, end: int, slug: str, info: d
 
 
 FAST = ("imp", "ethc")          # стратегии с быстрым входом: быстрый цикл, 🏃 Догон, готовые ордера, журнал попыток
+
+
+def live_coins(p: str) -> list[str]:
+    """🏃: монеты реальных ставок («💰 Реал», ethc_live_coins); у остальных стратегий — все их монеты."""
+    if p == "ethc":
+        return [a for a in str(_rs("ethc_live_coins") or "").split(",") if a]
+    return coins(p)
+
+
+def live_coin_ok(p: str, asset: str) -> bool:
+    return asset in live_coins(p)
 
 
 def chase_on(p: str = "imp") -> bool:
@@ -937,16 +1016,20 @@ def tick(now: float | None = None) -> int:
                 continue
             key = ("ethc", asset, w.start)
             t_left = w.end - now
-            if t_left > hi + 5 + 1e-9 or _check_done(key):
+            main_done = _check_done(key)
+            alt_done = not alt_on() or _check_done((ALT, asset, w.start))
+            if t_left > hi + 5 + 1e-9 or (main_done and alt_done):
                 continue
             if t_left < lo - 1e-9:
                 _passed(key)
                 continue
             ok, info = eval_ethc(w, now, track_only=t_left > hi + 1e-9)   # чуть до участка — только запомнить отрыв
-            if ok:
+            if ok and not main_done:
                 done += _enter("ethc", asset, "5m", w.start, w.end, w.slug, info, now)
-            elif t_left <= hi + 1e-9:
+            elif t_left <= hi + 1e-9 and not main_done:
                 _why_last[key] = info["why"]
+            if not alt_done and t_left <= hi + 1e-9:
+                ethc_alt(w, now)
     if len(_done) > 20000:
         for k in sorted(_done, key=lambda k: k[2])[:10000]:
             _done.pop(k, None)
@@ -1380,7 +1463,7 @@ def _fast_prep(p: str, w, t_left: float, hi: float, now: float) -> None:
     """Перед участком входа ⚡/🏃 и на нём (только если стратегия 🔴 и LIVE): заранее узнать, можно ли реальную (в момент
     сигнала — без запросов к базе), подписать ордера (при 🏃 Догоне потолок известен заранее) и держать соединение с
     биржей тёплым (без запросов оно живёт ~30 с, а участки ⚡ и 🏃 — 60–160 с)."""
-    if not live(p) or not _live_ready(w, now, p):
+    if not live(p) or not live_coin_ok(p, w.asset) or not _live_ready(w, now, p):
         return
     cfg = _fast_cfg(p)
     key = (p, w.asset, w.start)
@@ -1464,9 +1547,12 @@ def ethc_tick(now: float | None = None) -> float:
         if t_left > hi + lead + 1e-9:
             nxt = min(nxt, max(poll, t_left - hi - lead))
             continue
-        if t_left < lo - 1e-9 or _check_done(key):
+        main_done = _check_done(key)
+        alt_done = not alt_on() or _check_done((ALT, asset, w.start))
+        if t_left < lo - 1e-9 or (main_done and alt_done):
             continue
-        _fast_prep("ethc", w, t_left, hi, now)
+        if not main_done:
+            _fast_prep("ethc", w, t_left, hi, now)
         if t_left > hi + 1e-9:
             if t_left <= hi + 5 + 1e-9:
                 eval_ethc(w, now, track_only=True)              # чуть до участка — только запомнить отрыв
@@ -1475,10 +1561,14 @@ def ethc_tick(now: float | None = None) -> float:
                 nxt = min(nxt, max(poll, t_left - hi - 5))
             continue
         ok, info = eval_ethc(w, now)
-        if ok:
-            _enter("ethc", asset, "5m", w.start, w.end, w.slug, info, now)
-        else:
-            _why_last[key] = info["why"]
+        if not main_done:
+            if ok:
+                _enter("ethc", asset, "5m", w.start, w.end, w.slug, info, now)
+            else:
+                _why_last[key] = info["why"]
+                zone.update((w.up, w.down))
+        if not alt_done:
+            ethc_alt(w, now)
             zone.update((w.up, w.down))
         nxt = min(nxt, poll)
     _set_zone("ethc", zone)

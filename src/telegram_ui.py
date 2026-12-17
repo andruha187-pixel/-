@@ -2,7 +2,7 @@
 Телеграм: кнопочное меню бота стратегий и уведомления.
 
 /menu — главный экран: режим, по каждой стратегии — вкл/выкл, 🧪/🔴, монеты, ставка, итог за сегодня.
-  🛡 Сейф / ⚡ Импульс / 🔒 Замок / 👣 След / 🎯 Недооценка ETH / 🏃 Погоня ETH — экран стратегии: вкл/выкл,
+  🛡 Сейф / ⚡ Импульс / 🔒 Замок / 👣 След / 🎯 Недооценка ETH / 🏃 Погоня — экран стратегии: вкл/выкл,
      🧪 тест / 🔴 реально (с подтверждением),
      монеты (нажатие — вкл/выкл), ставка ($ или % банка), параметры правила (✏️ — своё значение сообщением),
      итоги, почему не было ставок.
@@ -50,11 +50,11 @@ BACKTEST = {
             "то же правило около нуля или в минусе (XRP, BNB, DOGE — минус) — поэтому только ETH, и плюс на ETH тоже может "
             "оказаться случайностью. Не «без проигрышей»: проигрывает ~1 из 7. Стакан ETH тонкий — ставка до $20–50. "
             "Сейчас только тест: смотрим, повторится ли вживую.",
-    "ethc": "Идея открытого бота doge-8 («Prob Chase»), проверена на нашем архиве ETH: ~2 ставки в день, выигрыш 60% "
-            "при цене 0.56, +12% на ставку. Вживую (тест 14–17.12) — 35 ставок, 91% выигрышей при цене 0.53, +$218 при "
-            "$5, но два входа по 0.08 и 0.10 дали почти половину, а 4 дня — мало. Цена после сигнала убегает за 2–4 с: "
-            "через 2 с купилось бы 26 из 35, через 4 с — 18. Поэтому v3.3.7: проверка каждые 0.1 с, 🏃 Догон до «💲 Цена "
-            "до», готовые ордера. Реал — начинать с $5 и смотреть по журналу, сколько исполняется.",
+    "ethc": "Идея открытого бота doge-8 («Prob Chase»). Архив 20.10–17.12, таблица «обычной» цены — по одной половине, "
+            "проверка — на другой: ETH — 2.3 ставки в день, 69% выигрышей при цене 0.55, +36% на ставку; BTC (своя "
+            "таблица, v3.3.8) — 2.3 в день, 65% при 0.54, +29%, через 2 с после сигнала +16%; обе половины в плюсе. "
+            "Вживую (тест ETH 14–17.12) — 35 ставок, 91%, но два входа по 0.08 и 0.10 дали почти половину. Цена после "
+            "сигнала убегает за 2–4 с, поэтому быстрый вход (v3.3.7). BTC сначала только в тесте (💰 Реал — ETH).",
     "followc": "Тот же кошелёк hanbaoji888, что у 👣, но без угадывания: бот подписан на события его сделок в "
                "блокчейне Polygon (биржа Polymarket пишет каждую сделку событием OrderFilled). Разбор 15.12: время его "
                "сделки в блокчейне отстаёт от потока биржи на 0.6 с в медиане (95% — до 1.5 с), а публичная история — "
@@ -112,7 +112,11 @@ def _same(a: float, b: float) -> bool:
 
 
 def _assets(p: str) -> list[str]:
-    return ["eth"] if p in ("ethv", "ethc") else settings.ASSETS
+    if p == "ethv":
+        return ["eth"]
+    if p == "ethc":
+        return list(runtime_state.CHASE_ASSETS)          # 🏃: ETH и (v3.3.8) BTC — у обеих есть таблица «обычной» цены
+    return settings.ASSETS
 
 
 # ------------------------------------------------------------ главное ----
@@ -187,7 +191,7 @@ PARAMS = {
             ("mom", "🚀 Ход")),
     "ethv": (("win", "⏱ Окно"), ("price", "💲 Цена"), ("edge", "📏 Перекос")),
     "ethc": (("win", "⏱ Окно"), ("pmax", "💲 Цена до"), ("cross", "📏 Отрыв %"), ("lag", "📉 Отставание"),
-             ("chase", "🏃 Догон")),
+             ("chase", "🏃 Догон"), ("lcoins", "💰 Реал"), ("alt", "🧪 Порог 2")),
     "lock": (("win", "⏱ Окно"), ("price", "💲 Цена"), ("gap", "📏 Зазор"), ("tries", "🔁 Попытки")),
     "safe": (("rules", "📶 Пороги Z"), ("price", "💲 Цена"), ("long", "📏 Раньше 15 с"), ("tries", "🔁 Ордеров"),
              ("fast", "⚡ Биржи")),
@@ -217,6 +221,11 @@ PROMPTS = {
     ("ethc", "cross"): "✏️ Отрыв 🏃: какой отрыв прогноза итоговой средней от страйка должен пересечь, % — «0.053» (у "
                        "doge-8 — $25 на BTC; меньше — ставок больше, на архиве хуже).",
     ("ethc", "lag"): "✏️ Отставание 🏃: насколько цена стороны ниже обычной при таком отрыве — «0.10» (10 пунктов).",
+    ("ethc", "alt"): "✏️ 🧪 Второй порог отрыва 🏃 — только тест, рядом с основным: «0.04» (%) или «нет». Его ставки "
+                     "пишутся отдельно (ethc2 в файлах) и не мешают основным; на экране 🏃 — сравнение по монетам. "
+                     "На архиве BTC ±0.04% давал вдвое больше ставок при похожем плюсе, но подобран по тем же данным.",
+    ("ethc", "lcoins"): "✏️ По каким монетам 🏃 ставит РЕАЛЬНО (остальные включённые — только тест): «eth», «eth,btc» "
+                        "или «нет». BTC добавлена 17.12 — сначала пусть покажет себя в тесте.",
     ("ethc", "chase"): "✏️ 🏃 Догон 🏃 Погони: «да» — реальный ордер сразу с потолком «💲 Цена до» (цена после сигнала "
                        "убегает за 2–4 с; купится по лучшей цене стакана, но не дороже потолка), ордера готовые; «нет» — "
                        "как раньше: цена сигнала + 1¢.",
@@ -294,6 +303,8 @@ def _current(p: str, kind: str) -> str:
         ("ethv", "edge"): f"{g('ethv_edge'):.2f}",
         ("ethc", "win"): f"{g('ethc_from')}–{g('ethc_to')} с", ("ethc", "pmax"): f"{g('ethc_pmax'):.2f}",
         ("ethc", "cross"): f"±{g('ethc_cross'):g}%", ("ethc", "lag"): f"{g('ethc_lag'):.2f}",
+        ("ethc", "lcoins"): (", ".join(a.upper() for a in S.live_coins("ethc")) or "ни одной — только тест"),
+        ("ethc", "alt"): (f"±{g('ethc_cross2'):g}% — только тест" if S.alt_on() else "нет"),
         ("ethc", "chase"): (f"да — реальный ордер сразу с потолком {S.live_cap('ethc'):.2f}, ордера готовые"
                             if g("ethc_chase") else "нет — цена сигнала + 1¢"),
         ("lock", "win"): f"{g('lock_from')}–{g('lock_to')} с", ("lock", "price"): f"{g('lock_pmin'):.2f}–{g('lock_pmax'):.2f}",
@@ -360,6 +371,9 @@ def strat_text(p: str, head: str = "") -> str:
         lines += follow.lines()
     if p == "imp":
         lines += S.live_cap_lines(p)
+    if p == "ethc":
+        lines.append("💰 Реальные — по: " + _current("ethc", "lcoins")
+                     + "".join(f"; {a.upper()} — тест" for a in S.coins("ethc") if a not in S.live_coins("ethc")))
     if p in ("imp", "ethc"):
         lines.append("🏃 Догон: " + _current(p, "chase"))
         if S.chase_on(p):
@@ -367,6 +381,8 @@ def strat_text(p: str, head: str = "") -> str:
             lines.append("Предподпись ордеров: " + presign.status_text(settings.IMP_PRESIGN if p == "imp"
                                                                         else settings.ETHC_PRESIGN))
         lines += S.imp_lines() if p == "imp" else S.ethc_lines()
+    if p == "ethc":
+        lines += S.alt_lines()
     if p == "followc":
         from src import chain_follow
         lines += chain_follow.lines()
@@ -730,6 +746,27 @@ def apply_input(p: str, kind: str, text: str) -> str:
         cap = S.live_cap("imp")
         return ("✅ ⚡ реальные: " + (f"только до {cap:.2f}, тест — до {rs.get('imp_pmax'):.2f}."
                                       if cap < rs.get("imp_pmax") - 1e-9 else "по тому же диапазону, что и тест."))
+    if p == "ethc" and kind == "alt":
+        low = (text or "").strip().lower().replace("%", "").replace(",", ".")
+        if any(low.startswith(w) for w in ("нет", "выкл", "off", "no")) or low in ("0", "0.0"):
+            rs.set("ethc_cross2", 0)
+            return "✅ 🏃 второй порог выключен."
+        v = parse_number(low, 0.01, 0.4, allow_off=False)
+        rs.set("ethc_cross2", v)
+        return f"✅ 🏃 второй порог: ±{rs.get('ethc_cross2'):g}% — только тест, рядом с основным ±{rs.get('ethc_cross'):g}%."
+    if p == "ethc" and kind == "lcoins":
+        low = (text or "").strip().lower()
+        if any(low.startswith(w) for w in ("нет", "никак", "выкл", "off", "no")):
+            rs.set("ethc_live_coins", "")
+            return "✅ 🏃 реальных ставок нет ни по одной монете — только тест."
+        words = [w for w in low.replace(",", " ").replace(";", " ").split() if w]
+        bad = [w for w in words if w not in rs.CHASE_ASSETS]
+        if not words or bad:
+            raise ValueError("монеты: eth, btc — например «eth» или «eth,btc», или «нет»")
+        rs.set("ethc_live_coins", ",".join(words))
+        test = [a.upper() for a in S.coins("ethc") if a not in S.live_coins("ethc")]
+        return ("✅ 🏃 реальные — по " + ", ".join(a.upper() for a in S.live_coins("ethc"))
+                + (f"; {', '.join(test)} — только тест." if test else "."))
     if p in ("imp", "ethc") and kind == "chase":
         t = text.strip().lower()
         if t not in ("да", "нет", "yes", "no", "1", "0", "вкл", "выкл"):
@@ -887,6 +924,7 @@ def stats_text() -> str:
             lines += ["  " + x for x in S.imp_lines()]
         if p == "ethc":
             lines += ["  " + x for x in S.ethc_lines()]
+            lines += ["  " + x for x in S.alt_lines()]
         if p == "follow":
             from src import follow
             lines += ["  " + x for x in follow.lines()]

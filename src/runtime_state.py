@@ -3,7 +3,7 @@
 в базе (bot_settings) и переживают рестарт, если база на постоянном томе.
 
 Стратегии — по префиксу: safe (🛡 Сейф 5m), imp (⚡ Импульс 5m), lock (🔒 Замок 5m), follow (👣 След), followc (⛓ След по
-блокчейну), ethv (🎯 Недооценка ETH), ethc (🏃 Погоня ETH). ↩️ Откат (reb) и 🕓 Фаворит 4h (f4) убраны: их старые настройки
+блокчейну), ethv (🎯 Недооценка ETH), ethc (🏃 Погоня: ETH и с v3.3.8 BTC). ↩️ Откат (reb) и 🕓 Фаворит 4h (f4) убраны: их старые настройки
 в базе просто не читаются. flip_* — 🛡 Переворот (хедж реальной покупки, исполнившейся намного дешевле сигнала).
 У каждой: вкл/выкл (_on),
 🔴 реально (_live, иначе только тест), монеты (_coins), ставка: $ (_stake) или % банка (_pct, режим _mode).
@@ -30,6 +30,16 @@ def _coins_csv(v) -> str:
     raw = v if isinstance(v, (list, tuple, builtins.set)) else str(v or "").split(",")
     ok = [a.strip().lower() for a in raw if a and a.strip().lower() in settings.ASSETS]
     return ",".join(sorted(dict.fromkeys(ok), key=lambda a: settings.ASSETS.index(a)))
+
+
+CHASE_ASSETS = ("eth", "btc")       # 🏃: таблицы «обычной» цены есть для ETH и BTC (v3.3.8)
+
+
+def _chase_coins(v) -> str:
+    """🏃: только монеты, для которых есть таблица (ETH, BTC); пусто — ни одной."""
+    raw = v if isinstance(v, (list, tuple, builtins.set)) else str(v or "").split(",")
+    want = {a.strip().lower() for a in raw if a}
+    return ",".join(a for a in CHASE_ASSETS if a in want)
 
 
 def _eth_only(v) -> str:
@@ -67,6 +77,12 @@ def _sec(lo: int, hi: int):
 
 def _range(lo: float, hi: float):
     return lambda v: round(min(hi, max(lo, float(v))), 3)
+
+
+def _cross2(v) -> float:
+    """🏃 второй порог (v3.3.9): 0 — выключен, иначе 0.01–0.4 %."""
+    x = float(v or 0)
+    return 0.0 if x <= 0 else _range(0.01, 0.4)(x)
 
 
 HEDGE_MODES = {"on": ("on", "да", "yes", "1", "true", "вкл", "реально", "real"),
@@ -192,8 +208,10 @@ _DEFAULTS = {
     "ethv_pmin": _price(min(settings.ETHV_MIN_PRICE, settings.ETHV_MAX_PRICE)),
     "ethv_pmax": _price(max(settings.ETHV_MIN_PRICE, settings.ETHV_MAX_PRICE)),
     "ethv_edge": _range(0.01, 0.5)(settings.ETHV_EDGE),
-    **_strat_defaults("ethc", settings.ETHC_ON, settings.ETHC_LIVE, "eth", settings.ETHC_STAKE_USDC,
-                      settings.ETHC_STAKE_PCT),
+    **_strat_defaults("ethc", settings.ETHC_ON, settings.ETHC_LIVE, settings.ETHC_COINS, settings.ETHC_STAKE_USDC,
+                      settings.ETHC_STAKE_PCT, coins_fn=_chase_coins),
+    "ethc_live_coins": _chase_coins(settings.ETHC_LIVE_COINS),   # 🏃: по каким монетам реальные (остальные — тест)
+    "ethc_cross2": _cross2(settings.ETHC_CROSS2_PCT),          # 🏃: второй порог отрыва — только тест (0 — нет)
     "ethc_from": _sec(31, 120)(max(settings.ETHC_FROM_SEC, settings.ETHC_TO_SEC)),
     "ethc_to": _sec(30, 119)(min(settings.ETHC_FROM_SEC, settings.ETHC_TO_SEC)),
     "ethc_pmax": _price(settings.ETHC_MAX_PRICE),
@@ -222,16 +240,18 @@ _CASTERS = {
     "ethv_from": _sec(7, 60), "ethv_to": _sec(6, 59), "ethv_pmin": _price, "ethv_pmax": _price,
     "ethv_edge": _range(0.01, 0.5),
     "ethc_from": _sec(31, 120), "ethc_to": _sec(30, 119), "ethc_pmax": _price, "ethc_cross": _range(0.01, 0.4),
-    "ethc_lag": _range(0.02, 0.5), "ethc_chase": _bool,
+    "ethc_lag": _range(0.02, 0.5), "ethc_chase": _bool, "ethc_live_coins": _chase_coins,
+    "ethc_cross2": _cross2,
 }
 for _p in STRATS:
     _CASTERS.update({f"{_p}_on": _bool, f"{_p}_live": _bool, f"{_p}_stake": _stake, f"{_p}_mode": _mode,
-                     f"{_p}_pct": _pct, f"{_p}_coins": _eth_only if _p in ("ethv", "ethc") else _coins_csv})
+                     f"{_p}_pct": _pct, f"{_p}_coins": (_eth_only if _p == "ethv" else _chase_coins if _p == "ethc"
+                                                         else _coins_csv)})
 
 _state: dict = dict(_DEFAULTS)
 
 
-MIGRATIONS = ("migr_safe_price_1213", "migr_follow_auto_1215")
+MIGRATIONS = ("migr_safe_price_1213", "migr_follow_auto_1215", "migr_ethc_btc_1217")
 OLD_FOLLOW_SIZES = (50.0, 75.0)          # размеры старого списка по умолчанию — он так не ставит (разбор 15.12)
 
 
@@ -273,6 +293,12 @@ def _migrate(stored: dict) -> None:
         else:                                                        # свой список — только без 50/75
             set("follow_sizes", ",".join(f"{v:g}" for v in sizes))
         storage.set_setting("migr_follow_auto_1215", 1)
+    if "migr_ethc_btc_1217" not in stored:
+        # 🏃 (v3.3.8): добавить BTC в тест — правило проверено на архиве BTC; реальные по BTC — только если добавить
+        # её в «💰 Реал» (ethc_live_coins), по умолчанию там одна ETH
+        if "ethc_coins" in stored and "btc" not in coins("ethc"):
+            set("ethc_coins", coins("ethc") + ["btc"])
+        storage.set_setting("migr_ethc_btc_1217", 1)
 
 
 set_ = builtins.set          # в модуле есть своя функция set(key, value)

@@ -151,6 +151,9 @@ def day_summary(day: int) -> str:
             lines += ["  " + x for x in S.imp_lines(day, day + DAY)]
         if p == "ethc":
             lines += ["  " + x for x in S.ethc_lines(day, day + DAY)]
+            alt = S.trade_stats(day, False, S.ALT, until_ts=day + DAY)
+            if alt["bets"] or S.alt_on():
+                lines.append("  " + S.stats_line(f"🧪 2-й порог ±{runtime_state.get('ethc_cross2'):g}% (тест)", alt))
         if p == "follow":
             from src import follow
             lines += ["  " + x for x in follow.lines(day, day + DAY)]
