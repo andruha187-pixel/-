@@ -51,8 +51,10 @@ BACKTEST = {
             "оказаться случайностью. Не «без проигрышей»: проигрывает ~1 из 7. Стакан ETH тонкий — ставка до $20–50. "
             "Сейчас только тест: смотрим, повторится ли вживую.",
     "ethc": "Идея открытого бота doge-8 («Prob Chase»), проверена на нашем архиве ETH: ~2 ставки в день, выигрыш 60% "
-            "при цене 0.56, +12% на ставку, вход на 2 с позже — тоже +12%. Но ставок мало, разброс огромный — пока это "
-            "гипотеза, а не доказанный плюс. Проигрывает 4 из 10. Только тест.",
+            "при цене 0.56, +12% на ставку. Вживую (тест 14–17.12) — 35 ставок, 91% выигрышей при цене 0.53, +$218 при "
+            "$5, но два входа по 0.08 и 0.10 дали почти половину, а 4 дня — мало. Цена после сигнала убегает за 2–4 с: "
+            "через 2 с купилось бы 26 из 35, через 4 с — 18. Поэтому v3.3.7: проверка каждые 0.1 с, 🏃 Догон до «💲 Цена "
+            "до», готовые ордера. Реал — начинать с $5 и смотреть по журналу, сколько исполняется.",
     "followc": "Тот же кошелёк hanbaoji888, что у 👣, но без угадывания: бот подписан на события его сделок в "
                "блокчейне Polygon (биржа Polymarket пишет каждую сделку событием OrderFilled). Разбор 15.12: время его "
                "сделки в блокчейне отстаёт от потока биржи на 0.6 с в медиане (95% — до 1.5 с), а публичная история — "
@@ -184,7 +186,8 @@ PARAMS = {
     "imp": (("win", "⏱ Окно"), ("price", "💲 Цена"), ("live", "💰 Реал до"), ("chase", "🏃 Догон"), ("atr", "📏 ATR"),
             ("mom", "🚀 Ход")),
     "ethv": (("win", "⏱ Окно"), ("price", "💲 Цена"), ("edge", "📏 Перекос")),
-    "ethc": (("win", "⏱ Окно"), ("pmax", "💲 Цена до"), ("cross", "📏 Отрыв %"), ("lag", "📉 Отставание")),
+    "ethc": (("win", "⏱ Окно"), ("pmax", "💲 Цена до"), ("cross", "📏 Отрыв %"), ("lag", "📉 Отставание"),
+             ("chase", "🏃 Догон")),
     "lock": (("win", "⏱ Окно"), ("price", "💲 Цена"), ("gap", "📏 Зазор"), ("tries", "🔁 Попытки")),
     "safe": (("rules", "📶 Пороги Z"), ("price", "💲 Цена"), ("long", "📏 Раньше 15 с"), ("tries", "🔁 Ордеров"),
              ("fast", "⚡ Биржи")),
@@ -214,6 +217,9 @@ PROMPTS = {
     ("ethc", "cross"): "✏️ Отрыв 🏃: какой отрыв прогноза итоговой средней от страйка должен пересечь, % — «0.053» (у "
                        "doge-8 — $25 на BTC; меньше — ставок больше, на архиве хуже).",
     ("ethc", "lag"): "✏️ Отставание 🏃: насколько цена стороны ниже обычной при таком отрыве — «0.10» (10 пунктов).",
+    ("ethc", "chase"): "✏️ 🏃 Догон 🏃 Погони: «да» — реальный ордер сразу с потолком «💲 Цена до» (цена после сигнала "
+                       "убегает за 2–4 с; купится по лучшей цене стакана, но не дороже потолка), ордера готовые; «нет» — "
+                       "как раньше: цена сигнала + 1¢.",
     ("lock", "win"): "✏️ Участок входа 🔒 — секунд до конца окна 5m: «15-6». На архиве лучше всего 15–6 (с 18 с уже хуже).",
     ("lock", "price"): "✏️ Цена лидера 🔒: «0.95-0.98». Верхняя граница — потолок ордера (по ней подписываем заранее).",
     ("lock", "gap"): "✏️ Зазор 🔒: насколько прогноз итоговой средней должен отличаться от средней на старте, % — например "
@@ -288,6 +294,8 @@ def _current(p: str, kind: str) -> str:
         ("ethv", "edge"): f"{g('ethv_edge'):.2f}",
         ("ethc", "win"): f"{g('ethc_from')}–{g('ethc_to')} с", ("ethc", "pmax"): f"{g('ethc_pmax'):.2f}",
         ("ethc", "cross"): f"±{g('ethc_cross'):g}%", ("ethc", "lag"): f"{g('ethc_lag'):.2f}",
+        ("ethc", "chase"): (f"да — реальный ордер сразу с потолком {S.live_cap('ethc'):.2f}, ордера готовые"
+                            if g("ethc_chase") else "нет — цена сигнала + 1¢"),
         ("lock", "win"): f"{g('lock_from')}–{g('lock_to')} с", ("lock", "price"): f"{g('lock_pmin'):.2f}–{g('lock_pmax'):.2f}",
         ("lock", "gap"): f"{g('lock_gap'):g}%" if g("lock_gap") else "без условия", ("lock", "tries"): f"{g('lock_tries')}",
         ("safe", "rules"): f"{S.safe_rules_text()} ({g('safe_rules')})",
@@ -352,11 +360,13 @@ def strat_text(p: str, head: str = "") -> str:
         lines += follow.lines()
     if p == "imp":
         lines += S.live_cap_lines(p)
-        lines.append("🏃 Догон: " + _current("imp", "chase"))
-        if S.chase_on("imp"):
+    if p in ("imp", "ethc"):
+        lines.append("🏃 Догон: " + _current(p, "chase"))
+        if S.chase_on(p):
             from src import presign
-            lines.append("Предподпись ордеров: " + presign.status_text(settings.IMP_PRESIGN))
-        lines += S.imp_lines()
+            lines.append("Предподпись ордеров: " + presign.status_text(settings.IMP_PRESIGN if p == "imp"
+                                                                        else settings.ETHC_PRESIGN))
+        lines += S.imp_lines() if p == "imp" else S.ethc_lines()
     if p == "followc":
         from src import chain_follow
         lines += chain_follow.lines()
@@ -720,13 +730,14 @@ def apply_input(p: str, kind: str, text: str) -> str:
         cap = S.live_cap("imp")
         return ("✅ ⚡ реальные: " + (f"только до {cap:.2f}, тест — до {rs.get('imp_pmax'):.2f}."
                                       if cap < rs.get("imp_pmax") - 1e-9 else "по тому же диапазону, что и тест."))
-    if p == "imp" and kind == "chase":
+    if p in ("imp", "ethc") and kind == "chase":
         t = text.strip().lower()
         if t not in ("да", "нет", "yes", "no", "1", "0", "вкл", "выкл"):
             raise ValueError("ответь «да» или «нет»")
-        rs.set("imp_chase", t in ("да", "yes", "1", "вкл"))
-        return "✅ ⚡ 🏃 Догон: " + (f"реальный ордер сразу с потолком {S.live_cap('imp'):.2f}." if rs.get("imp_chase")
-                                    else "выключен — ордер по цене сигнала + 1¢.")
+        rs.set(f"{p}_chase", t in ("да", "yes", "1", "вкл"))
+        icon = "⚡" if p == "imp" else "🏃 Погоня:"
+        return f"✅ {icon} 🏃 Догон: " + (f"реальный ордер сразу с потолком {S.live_cap(p):.2f}." if rs.get(f"{p}_chase")
+                                         else "выключен — ордер по цене сигнала + 1¢.")
     if p == "imp" and kind == "atr":
         rs.set("imp_atr", parse_number(text.replace("ATR", "").replace("atr", ""), 0, 20))
         return f"✅ Отрыв ⚡: ≥{rs.get('imp_atr'):g} ATR."
@@ -874,6 +885,8 @@ def stats_text() -> str:
             lines += ["  " + x for x in S.safe_lines()]
         if p == "imp":
             lines += ["  " + x for x in S.imp_lines()]
+        if p == "ethc":
+            lines += ["  " + x for x in S.ethc_lines()]
         if p == "follow":
             from src import follow
             lines += ["  " + x for x in follow.lines()]

@@ -199,6 +199,7 @@ _DEFAULTS = {
     "ethc_pmax": _price(settings.ETHC_MAX_PRICE),
     "ethc_cross": _range(0.01, 0.4)(settings.ETHC_CROSS_PCT),
     "ethc_lag": _range(0.02, 0.5)(settings.ETHC_LAG),
+    "ethc_chase": bool(settings.ETHC_CHASE),   # 🏃 Догон (v3.3.7): реальный ордер сразу с потолком «💲 Цена до»
     "last_report_day": 0,
 }
 
@@ -221,7 +222,7 @@ _CASTERS = {
     "ethv_from": _sec(7, 60), "ethv_to": _sec(6, 59), "ethv_pmin": _price, "ethv_pmax": _price,
     "ethv_edge": _range(0.01, 0.5),
     "ethc_from": _sec(31, 120), "ethc_to": _sec(30, 119), "ethc_pmax": _price, "ethc_cross": _range(0.01, 0.4),
-    "ethc_lag": _range(0.02, 0.5),
+    "ethc_lag": _range(0.02, 0.5), "ethc_chase": _bool,
 }
 for _p in STRATS:
     _CASTERS.update({f"{_p}_on": _bool, f"{_p}_live": _bool, f"{_p}_stake": _stake, f"{_p}_mode": _mode,

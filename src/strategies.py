@@ -15,6 +15,8 @@
 🏃 Погоня ETH 5m (ethc, только тест; идея открытого бота doge-8) — за ethc_from–ethc_to с до конца прогноз итоговой
    средней ETH пересёк ±ethc_cross % от страйка, а цена этой стороны ≤ ethc_pmax и ниже её «обычной» цены при таком
    отрыве (медиана по архиву) на ≥ ethc_lag — покупаем. Архив, вне выборки: ~2 ставки в день, 60% при цене 0.56.
+   v3.3.7 — быстрый вход, как у ⚡: проверка каждые ETHC_POLL_MS мс и по каждому изменению стакана (пересечение — против
+   отрыва ~1 с назад), 🏃 Догон до «💲 Цена до», готовые ордера, журнал попыток (lock_attempts, strategy = ethc).
 ↩️ Откат и 🕓 Фаворит 4h убраны 12.12 (META оставлены — старые ставки в истории и файлах подписаны).
 🔒 Замок 5m (lock) — как кошелёк hanbaoji888. Polymarket решает окно 5m по средней цене Chainlink за последние 60 с
    против средней за 60 с до старта. За lock_from–lock_to секунд до конца большая часть этой средней уже набрана: бот
@@ -119,8 +121,10 @@ def reset() -> None:
     for s in _zone_parts.values():
         s.clear()
     _safe_warm["ts"] = 0.0
-    _imp_warm["ts"] = 0.0
+    for k in _fast_warm:
+        _fast_warm[k] = 0.0
     _ethc_prev.clear()
+    _ethc_hist.clear()
     presign.reset()
     _done.clear()
     _why_last.clear()
@@ -431,6 +435,24 @@ def eval_ethv(w, now: float) -> tuple[bool, dict]:
 
 
 _ethc_prev: dict = {}          # 🏃 (монета, старт окна) → отрыв прогноза от страйка на прошлой проверке, %
+_ethc_hist: dict = {}          # 🏃 (монета, старт окна) → [(время, отрыв %)] за последние секунды (v3.3.7)
+ETHC_REF_SEC = 0.9             # пересечение — против отрыва не новее 0.9 с: как при проверке раз в секунду (так её и
+                               # проверяли на архиве), только замечаем сразу, а не до 1 с спустя
+ETHC_HIST_SEC = 5.0
+
+
+def _ethc_ref(key: tuple, now: float, dev: float) -> float | None:
+    """Отрыв ~1 с назад (последняя точка не новее ETHC_REF_SEC) и запомнить текущий. None — истории ещё нет."""
+    h = _ethc_hist.setdefault(key, [])
+    ref = None
+    for t, v in reversed(h):
+        if t <= now - ETHC_REF_SEC + 1e-9:
+            ref = v
+            break
+    h.append((now, dev))
+    while len(h) > 1 and h[0][0] < now - ETHC_HIST_SEC and h[1][0] <= now - ETHC_REF_SEC:
+        h.pop(0)
+    return ref
 
 
 def _ethc_check(w, now: float, side: str, dev: float, info: dict) -> tuple[bool, dict]:
@@ -466,11 +488,12 @@ def eval_ethc(w, now: float, track_only: bool = False) -> tuple[bool, dict]:
     dev = (st["proj"] - st["k"]) / st["k"] * 100
     info.update(price_now=st["price_now"], strike=round(st["k"], 8), dist_pct=dev)
     key = (w.asset, w.start)
-    prev = _ethc_prev.get(key)
+    prev = _ethc_ref(key, now, dev)
     _ethc_prev[key] = dev
     if len(_ethc_prev) > 200:
         for k in sorted(_ethc_prev, key=lambda k: k[1])[:100]:
             _ethc_prev.pop(k, None)
+            _ethc_hist.pop(k, None)
     if track_only:
         return False, dict(info, why="ещё рано")
     thr = float(_rs("ethc_cross"))
@@ -573,7 +596,7 @@ def _enter(p: str, asset: str, tf: str, start: int, end: int, slug: str, info: d
     tid = storage.trade_log(**base, price=price, size_usdc=spent, shares=round(spent / price, 4),
                             fee_usdc=fee_for(asset, tf, spent, price), dry_run=1, status="DRY",
                             note=note[:300] or None)
-    if p == "imp":
+    if p in FAST:
         _log_dry_attempt(p, asset, start, info, live_cap(p), usdc, price, spent)
     if on(p) and live(p) and not storage.trade_exists(p, asset, start, dry_run=False):
         why = live_blocked(now)
@@ -590,11 +613,23 @@ def _enter(p: str, asset: str, tf: str, start: int, end: int, slug: str, info: d
     return 1 if tid else 0
 
 
+FAST = ("imp", "ethc")          # стратегии с быстрым входом: быстрый цикл, 🏃 Догон, готовые ордера, журнал попыток
+
+
 def chase_on(p: str = "imp") -> bool:
-    """⚡ 🏃 Догон (v3.3.6): реальный ордер сразу с потолком «💰 Реал до», а не по ask сигнала + 1¢. Реальные 15–17.12:
-    до 0.70 исполнилось 2 попытки из 17 — цена за 1–4 с уходила вверх (0.62 → 0.76 → 0.89), а не исполнившиеся выиграли
-    бы в 80% случаев. На архиве вход по 0.65–0.70 — тоже в плюсе (+13% на ставку), так что доплатить до потолка можно."""
-    return p == "imp" and bool(_rs("imp_chase"))
+    """🏃 Догон: реальный ордер сразу с потолком цены стратегии (⚡ — «💰 Реал до», 🏃 Погоня — «💲 Цена до»), а не по ask
+    сигнала + 1¢. ⚡ (v3.3.6): реальные 15–17.12 до 0.70 — исполнилось 2 попытки из 17, цена за 1–4 с уходила вверх
+    (0.62 → 0.76 → 0.89), а не исполнившиеся выиграли бы в 80% случаев. 🏃 (v3.3.7): тест 14–17.12 — цена после сигнала
+    убегает за 2–4 с (0.10 → 0.67, 0.52 → 0.90)."""
+    return p in FAST and bool(_rs(f"{p}_chase"))
+
+
+def _fast_cfg(p: str) -> dict:
+    """Настройки быстрого входа стратегии (⚡ — IMP_*, 🏃 — ETHC_*)."""
+    pre = "IMP" if p == "imp" else "ETHC"
+    g = lambda k: getattr(settings, f"{pre}_{k}")  # noqa: E731
+    return {"poll_ms": g("POLL_MS"), "presign": g("PRESIGN"), "presign_n": g("PRESIGN_N"),
+            "lead": g("PRESIGN_LEAD_SEC"), "warm_every": g("WARM_EVERY_SEC")}
 
 
 def _book_now(token: str) -> dict:
@@ -668,10 +703,10 @@ async def _live_buy(token: str, cap: float, usdc: float):
 
 
 async def _live_order(p: str, token: str, cap: float, usdc: float, meta: dict):
-    """Один реальный FAK не дороже cap: (USDC, акций, id, статус) или None — не исполнился. ⚡ с 🏃 Догоном — готовым
-    (подписанным заранее) ордером, если он есть в пуле: потолок известен заранее (v3.3.6). meta["path"] — как ушёл."""
+    """Один реальный FAK не дороже cap: (USDC, акций, id, статус) или None — не исполнился. ⚡ и 🏃 с Догоном — готовым
+    (подписанным заранее) ордером, если он есть в пуле: потолок известен заранее (v3.3.6–3.3.7). meta["path"] — как ушёл."""
     from src import polymarket_client
-    if p == "imp" and settings.IMP_PRESIGN and chase_on(p):
+    if p in FAST and _fast_cfg(p)["presign"] and chase_on(p):
         try:
             resp, sent = await _lock_send(token, cap, usdc, meta, use_presign=True)
         except Exception as exc:  # noqa: BLE001
@@ -1324,7 +1359,7 @@ def lock_tick(now: float | None = None) -> float:
 
 
 def _set_zone(part: str, tokens: set) -> None:
-    """Токены окон на участке входа 🔒, 🛡 и ⚡: изменение их стакана будит быстрый цикл."""
+    """Токены окон на участке входа 🔒, 🛡, ⚡ и 🏃: изменение их стакана будит быстрый цикл."""
     _zone_parts[part] = set(tokens)
     _zone_tokens.clear()
     for s in _zone_parts.values():
@@ -1338,28 +1373,33 @@ def _on_book(token: str, _recv_ms=None, _server_ms=None) -> None:
         ev.set()
 
 
-_imp_warm = {"ts": 0.0}
+_fast_warm = {"imp": 0.0, "ethc": 0.0}
 
 
-def _imp_prep(w, t_left: float, hi: float, now: float) -> None:
-    """Перед участком ⚡ и на нём (только если ⚡ 🔴 и LIVE): заранее узнать, можно ли реальную (в момент сигнала — без
-    запросов к базе), подписать ордера (при 🏃 Догоне потолок известен заранее — «💰 Реал до») и держать соединение с
-    биржей тёплым (без запросов оно живёт ~30 с, а участок ⚡ — 160 с)."""
-    if not live("imp") or not _live_ready(w, now, "imp"):
+def _fast_prep(p: str, w, t_left: float, hi: float, now: float) -> None:
+    """Перед участком входа ⚡/🏃 и на нём (только если стратегия 🔴 и LIVE): заранее узнать, можно ли реальную (в момент
+    сигнала — без запросов к базе), подписать ордера (при 🏃 Догоне потолок известен заранее) и держать соединение с
+    биржей тёплым (без запросов оно живёт ~30 с, а участки ⚡ и 🏃 — 60–160 с)."""
+    if not live(p) or not _live_ready(w, now, p):
         return
-    key = ("imp", w.asset, w.start)
-    if settings.IMP_PRESIGN and chase_on("imp") and presign.status["enabled"] and key not in _presign_started \
-            and t_left <= hi + settings.IMP_PRESIGN_LEAD_SEC + 1e-9:
+    cfg = _fast_cfg(p)
+    key = (p, w.asset, w.start)
+    if cfg["presign"] and chase_on(p) and presign.status["enabled"] and key not in _presign_started \
+            and t_left <= hi + cfg["lead"] + 1e-9:
         _presign_started.add(key)
         if len(_presign_started) > 5000:
             _presign_started.clear()
             _presign_started.add(key)
-        cap = round(live_cap("imp"), 2)
-        _spawn(_presign_job([w.up, w.down], cap, order_usdc("imp", cap), max(1, settings.IMP_PRESIGN_N), w.end))
-    every = settings.IMP_WARM_EVERY_SEC
-    if every > 0 and t_left <= hi + settings.LOCK_WARM_SEC + 1e-9 and now - _imp_warm["ts"] >= every:
-        _imp_warm["ts"] = now
+        cap = round(live_cap(p), 2)
+        _spawn(_presign_job([w.up, w.down], cap, order_usdc(p, cap), max(1, int(cfg["presign_n"])), w.end))
+    every = cfg["warm_every"]
+    if every > 0 and t_left <= hi + settings.LOCK_WARM_SEC + 1e-9 and now - _fast_warm.get(p, 0.0) >= every:
+        _fast_warm[p] = now
         _spawn(_warm(w.up))
+
+
+def _imp_prep(w, t_left: float, hi: float, now: float) -> None:
+    _fast_prep("imp", w, t_left, hi, now)
 
 
 def imp_tick(now: float | None = None) -> float:
@@ -1400,6 +1440,56 @@ def imp_tick(now: float | None = None) -> float:
     return nxt
 
 
+def ethc_tick(now: float | None = None) -> float:
+    """🏃 в быстром цикле (v3.3.7): на участке входа — каждые ETHC_POLL_MS мс и по каждому изменению стакана (было — раз
+    в секунду, а цена после сигнала убегает за 2–4 с). За 5 с до участка — только запоминать отрыв (как в tick()), ещё
+    раньше — подготовка реала. Пересечение отрыва — против значения ~1 с назад (_ethc_ref), как при проверке раз в
+    секунду. Медленный tick() тоже проверяет 🏃 — второй вход в то же окно невозможен (_done)."""
+    now = time.time() if now is None else now
+    if not on("ethc"):
+        _set_zone("ethc", set())
+        return 1.0
+    hi, lo = float(_rs("ethc_from")), float(_rs("ethc_to"))
+    cfg = _fast_cfg("ethc")
+    poll = max(0.02, cfg["poll_ms"] / 1000.0)
+    lead = max(cfg["lead"], settings.LOCK_WARM_SEC, 5)
+    nxt = 1.0
+    zone: set = set()
+    for asset in coins("ethc"):
+        w = windows.current(asset, now)
+        if w is None:
+            continue
+        key = ("ethc", asset, w.start)
+        t_left = w.end - now
+        if t_left > hi + lead + 1e-9:
+            nxt = min(nxt, max(poll, t_left - hi - lead))
+            continue
+        if t_left < lo - 1e-9 or _check_done(key):
+            continue
+        _fast_prep("ethc", w, t_left, hi, now)
+        if t_left > hi + 1e-9:
+            if t_left <= hi + 5 + 1e-9:
+                eval_ethc(w, now, track_only=True)              # чуть до участка — только запомнить отрыв
+                nxt = min(nxt, poll)
+            else:
+                nxt = min(nxt, max(poll, t_left - hi - 5))
+            continue
+        ok, info = eval_ethc(w, now)
+        if ok:
+            _enter("ethc", asset, "5m", w.start, w.end, w.slug, info, now)
+        else:
+            _why_last[key] = info["why"]
+            zone.update((w.up, w.down))
+        nxt = min(nxt, poll)
+    _set_zone("ethc", zone)
+    return nxt
+
+
+def ethc_lines(since_ts: float = 0, until_ts: float | None = None) -> list[str]:
+    """Сводка сигналов и реальных ордеров 🏃 (v3.3.7) — как у ⚡."""
+    return _attempt_lines("ethc", since_ts, until_ts)
+
+
 def imp_lines(since_ts: float = 0, until_ts: float | None = None) -> list[str]:
     """Сводка сигналов и реальных ордеров ⚡: держится ли цена ≤ потолка реала через 0.5 и 1 с после сигнала, сколько
     реальных купилось, задержки (v3.3.6)."""
@@ -1407,8 +1497,8 @@ def imp_lines(since_ts: float = 0, until_ts: float | None = None) -> list[str]:
 
 
 async def _lock_loop() -> None:
-    """Быстрый цикл 🔒 Замка, 🛡 Сейфа и ⚡ Импульса: на участке входа — по каждому изменению стакана и не реже
-    LOCK_POLL_MS / IMP_POLL_MS мс."""
+    """Быстрый цикл 🔒 Замка, 🛡 Сейфа, ⚡ Импульса и 🏃 Погони ETH: на участке входа — по каждому изменению стакана и
+    не реже LOCK_POLL_MS / IMP_POLL_MS / ETHC_POLL_MS мс."""
     ev = asyncio.Event()
     _wake["event"] = ev
     book_stream.add_listener(_on_book)
@@ -1416,7 +1506,7 @@ async def _lock_loop() -> None:
     while True:
         delay = 1.0
         now = time.time()
-        for fn in (lock_tick, safe_tick, imp_tick):
+        for fn in (lock_tick, safe_tick, imp_tick, ethc_tick):
             try:
                 delay = min(delay, fn(now))
             except Exception as exc:  # noqa: BLE001
