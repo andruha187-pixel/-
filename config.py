@@ -277,6 +277,14 @@ class Settings:
     # но ставок мало — пока это только гипотеза.
     ETHC_ON: bool = _get_bool("ETHC_ON", True)
     ETHC_LIVE: bool = _get_bool("ETHC_LIVE", False)
+    # v3.3.8: и BTC (своя таблица «обычной» цены по архиву BTC). Архив, вне выборки: ±0.053% — 2.3 ставки в день, 65%
+    # выигрышей при цене 0.54, +29% на ставку (+16% при входе через 2 с), обе половины в плюсе. Реальные — только по
+    # монетам ETHC_LIVE_COINS (по умолчанию ETH): BTC сначала копит тест вживую.
+    ETHC_COINS: str = os.getenv("ETHC_COINS", "eth,btc")
+    # v3.3.9: второй порог отрыва — только тест, рядом с основным (ставки — отдельная стратегия ethc2 в базе). На архиве
+    # BTC ±0.04% — 4.3 ставки в день, +31% на ставку (+23% через 2 с), но порог подобран по тем же данным — проверяем вживую.
+    ETHC_CROSS2_PCT: float = _get_float("ETHC_CROSS2_PCT", 0.04)       # 0 — выключить
+    ETHC_LIVE_COINS: str = os.getenv("ETHC_LIVE_COINS", "eth")
     ETHC_FROM_SEC: int = _get_int("ETHC_FROM_SEC", 90)
     ETHC_TO_SEC: int = _get_int("ETHC_TO_SEC", 30)
     ETHC_CROSS_PCT: float = _get_float("ETHC_CROSS_PCT", 0.053)
