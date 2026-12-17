@@ -284,6 +284,14 @@ class Settings:
     ETHC_MAX_PRICE: float = _get_float("ETHC_MAX_PRICE", 0.65)
     ETHC_STAKE_USDC: float = _get_float("ETHC_STAKE_USDC", 5.0)
     ETHC_STAKE_PCT: float = _get_float("ETHC_STAKE_PCT", 0.0)
+    # v3.3.7 — 🏃 покупает быстрее, как ⚡ (v3.3.6). Тест 14–17.12: 35 ставок, 91% выигрышей при цене 0.53; цена после
+    # сигнала убегает за 2–4 с (0.10 → 0.67, 0.52 → 0.90): вход через 2 с — купилось бы 26 из 35, через 4 с — 18.
+    ETHC_POLL_MS: int = _get_int("ETHC_POLL_MS", 100)          # на участке — каждые N мс и по каждому изменению стакана
+    ETHC_CHASE: bool = _get_bool("ETHC_CHASE", True)           # 🏃 Догон: реальный ордер сразу с потолком «💲 Цена до»
+    ETHC_PRESIGN: bool = _get_bool("ETHC_PRESIGN", True)       # готовые ордера (при Догоне)
+    ETHC_PRESIGN_N: int = _get_int("ETHC_PRESIGN_N", 2)
+    ETHC_PRESIGN_LEAD_SEC: int = _get_int("ETHC_PRESIGN_LEAD_SEC", 10)
+    ETHC_WARM_EVERY_SEC: int = _get_int("ETHC_WARM_EVERY_SEC", 20)
 
     # --- 🔎 Поиск чужих ботов на GitHub (кнопка в «📤 Файлы»). Токен — classic, без галочек; можно и прислать боту ---
     GITHUB_TOKEN: str = os.getenv("GITHUB_TOKEN", "")
