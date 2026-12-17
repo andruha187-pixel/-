@@ -17,7 +17,7 @@ SQLite-хранилище бота стратегий:
                  src — кто принёс событие первым: подписка или ⚡ опрос узла);
   hf_windows   — последние 75 с окон BTC каждые 0.2 с: цены Binance/фьючерсов/Coinbase, Chainlink, стакан и все
                  сделки рынка (для разбора, откуда берёт данные hanbaoji888);
-  lock_attempts — каждая попытка входа 🔒 Замка и 🛡 Сейфа (колонка strategy): тест/реально, предподписанный ордер
+  lock_attempts — каждая попытка входа 🔒 Замка, 🛡 Сейфа и ⚡ Импульса (колонка strategy): тест/реально, предподписанный ордер
                  или обычный, задержка ответа биржи, исполнилось ли и по какой цене, ask через 0.5 и 1 с после сигнала
                  (держится ли цена), у 🛡 — запас Z по Chainlink и по быстрым ценам бирж (z, z_fast).
 В windows ещё k_twap / end_twap — средняя Chainlink за 60 с до старта и за последние 60 с окна (по ним Polymarket
@@ -223,7 +223,10 @@ CREATE TABLE IF NOT EXISTS hf_windows (
 TRADE_GUARD_COLUMNS = ("plan_rest", "part2_usdc", "part2_price", "part2_t_left", "hedge_usdc", "hedge_shares",
                        "hedge_price", "hedge_fee", "hedge_t_left")
 TRADE_LATER_COLUMNS = ("z",)                                   # 🛡 Сейф: запас Z в момент входа
-LOCK_LATER_COLUMNS = (("strategy", "TEXT"), ("z", "REAL"), ("z_fast", "REAL"))   # попытки 🛡 — в той же таблице
+LOCK_LATER_COLUMNS = (("strategy", "TEXT"), ("z", "REAL"), ("z_fast", "REAL"),   # попытки 🛡 — в той же таблице
+                      # v3.3.6 (⚡ и все реальные ордера): стакан прямо перед отправкой — лучший ask, объём на нём (акций),
+                      # возраст стакана (мс) — видно, ушла ли цена ещё до ордера или стакан был старый
+                      ("ask_send", "REAL"), ("ask_size", "REAL"), ("book_age_ms", "REAL"))
 _MIGRATIONS = {"windows": (("k_twap", "REAL"), ("end_twap", "REAL")),
                "trades": tuple((c, "REAL") for c in TRADE_GUARD_COLUMNS + TRADE_LATER_COLUMNS),
                "lock_attempts": LOCK_LATER_COLUMNS,

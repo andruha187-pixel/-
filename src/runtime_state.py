@@ -144,6 +144,7 @@ _DEFAULTS = {
     "imp_live_pmax": _price(settings.IMP_LIVE_MAX_PRICE),       # ⚡: потолок цены реальных ставок (тест — до imp_pmax)
     "imp_atr": _nonneg(settings.IMP_MIN_ATR),
     "imp_mom": _nonneg(settings.IMP_MOM_PCT),
+    "imp_chase": bool(settings.IMP_CHASE),     # ⚡ 🏃 Догон (v3.3.6): реальный ордер сразу с потолком «💰 Реал до»
     **_strat_defaults("lock", settings.LOCK_ON, settings.LOCK_LIVE, settings.LOCK_COINS, settings.LOCK_STAKE_USDC,
                       settings.LOCK_STAKE_PCT),
     "lock_from": _sec(3, 60)(max(settings.LOCK_FROM_SEC, settings.LOCK_TO_SEC)),
@@ -206,7 +207,7 @@ _CASTERS = {
     "safe_long": _coins_csv, "safe_rules": _zrules_csv, "safe_to": _sec(2, 30), "safe_pmin": _price,
     "safe_pmax": _price, "safe_fast": _bool, "safe_tries": _sec(1, 10),
     "imp_from": _sec(10, 295), "imp_to": _sec(5, 290), "imp_pmin": _price, "imp_pmax": _price, "imp_live_pmax": _price,
-    "imp_atr": _nonneg, "imp_mom": _nonneg,
+    "imp_atr": _nonneg, "imp_mom": _nonneg, "imp_chase": _bool,
     "lock_from": _sec(3, 60), "lock_to": _sec(2, 59), "lock_pmin": _price, "lock_pmax": _price, "lock_gap": _nonneg,
     "lock_tries": _sec(1, 5),
     "follow_from": _sec(3, 300), "follow_to": _sec(1, 299), "follow_pmin": _price, "follow_pmax": _price,

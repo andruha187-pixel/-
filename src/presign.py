@@ -1,8 +1,11 @@
 """
-Пул предподписанных ордеров 🔒 Замка, 🛡 Сейфа и 👣 Следа.
+Пул предподписанных ордеров 🔒 Замка, 🛡 Сейфа, ⚡ Импульса и 👣 Следа.
 
 🛡: за SAFE_PRESIGN_LEAD_SEC до участка входа (у BTC — с 62 с до конца, у остальных — с 15 с) — по каждому токену окна
 столько ордеров, сколько ордеров за окно (safe_tries): FAK BUY на сумму ставки с потолком safe_pmax.
+
+⚡ (v3.3.6, при 🏃 Догоне): за IMP_PRESIGN_LEAD_SEC до участка входа — по каждому токену окна IMP_PRESIGN_N ордеров FAK
+BUY на сумму ставки с потолком «💰 Реал до» (imp_live_pmax).
 
 👣: за FOLLOW_PRESIGN_LEAD_SEC до участка сигналов — по каждому токену текущих окон BTC (5m и 15m) по одному ордеру на
 каждую нужную сумму: вся ставка, первая часть 🪜 и остаток 🪜 (потолок follow_pmax).
@@ -125,11 +128,11 @@ def sign_ms() -> float | None:
 
 def status_text(enabled_by_config: bool) -> str:
     if not enabled_by_config:
-        return "⏸ выключена в настройках (LOCK_PRESIGN / SAFE_PRESIGN=false) — ордер подписывается в момент сигнала"
+        return "⏸ выключена в настройках (LOCK_PRESIGN / SAFE_PRESIGN / IMP_PRESIGN=false) — ордер подписывается в момент сигнала"
     if not status["enabled"]:
         return f"❌ не работает: {status['error'] or 'ошибка SDK'} — ордера идут обычной отправкой"
     if status["ok"] is None:
-        return "ещё не было (подписывает, когда 🔒, 🛡 или 👣 в 🔴 реально и бот в LIVE)"
+        return "ещё не было (подписывает, когда 🔒, 🛡, ⚡ или 👣 в 🔴 реально и бот в LIVE)"
     ms = sign_ms()
     from src import polymarket_client
     meth = polymarket_client.post_method()
