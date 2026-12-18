@@ -45,7 +45,9 @@ async def main():
             await telegram_ui.notify(text)
         except Exception as exc:  # noqa: BLE001
             log.warning("Стартовое сообщение не ушло: %s", exc)
-        jobs = [chainlink_feed.run_forever(), atr_feed.run_forever(), strategies.run_forever(), reporting.daily_loop()]
+        from src import health
+        jobs = [chainlink_feed.run_forever(), atr_feed.run_forever(), strategies.run_forever(), reporting.daily_loop(),
+                health.run_forever()]                     # v3.3.10: лента биржи, CPU, цикл — раз в минуту в health
         if settings.USE_LIVE_BOOK_STREAM:
             jobs.append(book_stream.run_forever())
         tasks = [asyncio.create_task(j) for j in jobs]

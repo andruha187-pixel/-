@@ -193,7 +193,8 @@ async def _fetch(asset: str, start: int, label: str, end: int) -> Win | None:
         return None
     up, down = toks
     if settings.USE_LIVE_BOOK_STREAM:
-        book_stream.subscribe([up, down], watch_after_ms=int(start * 1000) if start > time.time() else None)
+        book_stream.subscribe([up, down], watch_after_ms=int(start * 1000) if start > time.time() else None,
+                              lane=f"{asset}:{label}")      # v3.3.10: BTC/ETH 5m — свой сокет (BOOK_WS_LANES)
     return Win(asset, start, end, slug_for(asset, start, label), up, down, tf=label)
 
 

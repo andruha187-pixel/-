@@ -13,9 +13,12 @@
                        бот: ставка или почему нет);
     *_hf_btc.zip     — последние 75 с окон BTC 5m/15m за сутки, каждые 0.2 с: Binance спот/фьючерсы, Coinbase,
                        Chainlink, стакан + все сделки рынка с мс (разбор источника данных hanbaoji888);
-    *_lock_attempts.csv — попытки 🔒 Замка, 🛡 Сейфа, ⚡ Импульса и 🏃 Погони (колонка strategy): тест/реально, готовый ордер или обычный,
-                       задержка ответа биржи (мс), от сигнала (мс), исполнилось ли и почём, ask лидера через 0.5 и 1 с
-                       после сигнала; у 🛡 — запас Z по Chainlink и по быстрым ценам бирж (z, z_fast).
+    *_lock_attempts.csv — попытки 🔒 Замка, 🛡 Сейфа, ⚡ Импульса, 🏃 Погони и 🏃 Погони-2 (колонка strategy):
+                       тест/реально, готовый ордер или обычный, задержка ответа биржи (мс), от сигнала (мс), исполнилось
+                       ли и почём, ask лидера через 0.5 и 1 с после сигнала; у 🛡 — запас Z (z, z_fast). v3.3.10 —
+                       разбор «не исполнился»: ответ биржи (error), 3 уровня стакана перед ордером (asks3), отставание
+                       нашего стакана (feed_lag_ms), после отказа — наш стакан (ws_asks3_after), стакан биржи по REST
+                       (rest_asks3, rest_ms) и сделки других рядом (trades_near).
   Раз в сутки (в REPORT_HOUR_UTC) — итог за прошедшие сутки по стратегиям и файл ставок за них.
 """
 from __future__ import annotations
@@ -114,6 +117,10 @@ def build_files(since_ts: int = 0, now: float | None = None) -> list[tuple[str, 
     if la:
         files.append((_write(f"{base}_lock_attempts.csv", _csv_bytes(storage.LOCK_COLUMNS, la)),
                       f"🔒🛡⚡🏃 Попытки Замка, Сейфа, Импульса и Погони: {len(la)}"))
+    hl = storage.health_export(max(since_ts, now - 7 * DAY))
+    if hl:
+        files.append((_write(f"{base}_health.csv", _csv_bytes(storage.HEALTH_COLUMNS, hl)),
+                      f"📡 Лента биржи и нагрузка бота поминутно (7 дней): {len(hl)} строк"))
     return files
 
 
@@ -135,6 +142,7 @@ async def send_all() -> int:
 
 def day_summary(day: int) -> str:
     lines = [f"📅 Итог за {time.strftime('%d.%m', time.gmtime(day))} (UTC)"]
+    lines += health_day_lines(day)
     for p in S.ORDER:
         t_day = S.trade_stats(day, False, p, until_ts=day + DAY)
         r_day = S.trade_stats(day, True, p, until_ts=day + DAY)
@@ -149,11 +157,8 @@ def day_summary(day: int) -> str:
             lines += ["  " + x for x in S.safe_lines(day, day + DAY)]
         if p == "imp":
             lines += ["  " + x for x in S.imp_lines(day, day + DAY)]
-        if p == "ethc":
-            lines += ["  " + x for x in S.ethc_lines(day, day + DAY)]
-            alt = S.trade_stats(day, False, S.ALT, until_ts=day + DAY)
-            if alt["bets"] or S.alt_on():
-                lines.append("  " + S.stats_line(f"🧪 2-й порог ±{runtime_state.get('ethc_cross2'):g}% (тест)", alt))
+        if p in S.CHASE:
+            lines += ["  " + x for x in S.ethc_lines(day, day + DAY, p)]
         if p == "follow":
             from src import follow
             lines += ["  " + x for x in follow.lines(day, day + DAY)]
@@ -161,6 +166,31 @@ def day_summary(day: int) -> str:
             from src import chain_follow
             lines += ["  " + x for x in chain_follow.lines(day, day + DAY)]
     return "\n".join(lines)
+
+
+def health_day_lines(day: int) -> list[str]:
+    """📡 За сутки: по сокетам — доля минут, когда опоздание ленты доходило до >1 с, худшее опоздание, переподключений;
+    CPU бота (90-й процентиль минут) и троттлинг."""
+    rows = [dict(zip(storage.HEALTH_COLUMNS, r)) for r in storage.health_export(day) if r[0] < day + DAY]
+    if not rows:
+        return []
+    by: dict[str, list[dict]] = {}
+    for r in rows:
+        by.setdefault(r["lane"], []).append(r)
+    parts = []
+    for name, rs in sorted(by.items(), key=lambda kv: (kv[0] == "main", kv[0])):
+        bad = sum(1 for r in rs if (r["lag_max"] or 0) > 1000)
+        worst = max((r["lag_max"] or 0) for r in rs)
+        rc = sum(r["lag_reconnects"] or 0 for r in rs)
+        from src.health import lane_label
+        label = lane_label(name)
+        parts.append(f"{label}: опаздывала >1 с в {bad / len(rs):.0%} минут, худшее {worst / 1000:.0f} с"
+                     + (f", переподключений {rc}" if rc else ""))
+    cpu = sorted(r["cpu_pct"] for r in rows if r["cpu_pct"] is not None)
+    thr = [r["throttled_pct"] for r in rows if r["throttled_pct"] is not None]
+    tail = (f"; CPU бота (90% минут) ≤{cpu[min(len(cpu) - 1, int(len(cpu) * 0.9))]:.0f}%" if cpu else "") + (
+        f", троттлинг до {max(thr):.0f}%" if thr and max(thr) > 0.5 else "")
+    return ["📡 Лента биржи — " + "; ".join(parts) + tail]
 
 
 async def daily_loop() -> None:

@@ -243,7 +243,7 @@ async def tick15(now: float | None = None) -> None:
             continue
         old = _w15.get(asset)
         _w15[asset] = W15(asset, start, start + STEP15, f"{asset}-updown-15m-{start}", toks[0], toks[1])
-        book_stream.subscribe([toks[0], toks[1]])
+        book_stream.subscribe([toks[0], toks[1]], lane=f"{asset}:15m")
         if old is not None:
             asyncio.get_running_loop().call_later(30, book_stream.unsubscribe, [old.up, old.down])
 

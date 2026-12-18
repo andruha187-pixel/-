@@ -3,7 +3,7 @@
 в базе (bot_settings) и переживают рестарт, если база на постоянном томе.
 
 Стратегии — по префиксу: safe (🛡 Сейф 5m), imp (⚡ Импульс 5m), lock (🔒 Замок 5m), follow (👣 След), followc (⛓ След по
-блокчейну), ethv (🎯 Недооценка ETH), ethc (🏃 Погоня: ETH и с v3.3.8 BTC). ↩️ Откат (reb) и 🕓 Фаворит 4h (f4) убраны: их старые настройки
+блокчейну), ethv (🎯 Недооценка ETH), ethc (🏃 Погоня: ETH и с v3.3.8 BTC), ethc2 (🏃 Погоня-2, порог ±0.04%, v3.3.10). ↩️ Откат (reb) и 🕓 Фаворит 4h (f4) убраны: их старые настройки
 в базе просто не читаются. flip_* — 🛡 Переворот (хедж реальной покупки, исполнившейся намного дешевле сигнала).
 У каждой: вкл/выкл (_on),
 🔴 реально (_live, иначе только тест), монеты (_coins), ставка: $ (_stake) или % банка (_pct, режим _mode).
@@ -14,7 +14,7 @@ import builtins
 from config import settings
 from src import storage
 
-STRATS = ("safe", "imp", "lock", "follow", "followc", "ethv", "ethc")
+STRATS = ("safe", "imp", "lock", "follow", "followc", "ethv", "ethc", "ethc2")
 PRICE_LIMITS = (0.05, 0.99)
 STAKE_LIMITS = (1.0, 1000.0)
 PCT_LIMITS = (0.1, 100.0)
@@ -77,12 +77,6 @@ def _sec(lo: int, hi: int):
 
 def _range(lo: float, hi: float):
     return lambda v: round(min(hi, max(lo, float(v))), 3)
-
-
-def _cross2(v) -> float:
-    """🏃 второй порог (v3.3.9): 0 — выключен, иначе 0.01–0.4 %."""
-    x = float(v or 0)
-    return 0.0 if x <= 0 else _range(0.01, 0.4)(x)
 
 
 HEDGE_MODES = {"on": ("on", "да", "yes", "1", "true", "вкл", "реально", "real"),
@@ -211,7 +205,14 @@ _DEFAULTS = {
     **_strat_defaults("ethc", settings.ETHC_ON, settings.ETHC_LIVE, settings.ETHC_COINS, settings.ETHC_STAKE_USDC,
                       settings.ETHC_STAKE_PCT, coins_fn=_chase_coins),
     "ethc_live_coins": _chase_coins(settings.ETHC_LIVE_COINS),   # 🏃: по каким монетам реальные (остальные — тест)
-    "ethc_cross2": _cross2(settings.ETHC_CROSS2_PCT),          # 🏃: второй порог отрыва — только тест (0 — нет)
+    # 🏃 Погоня-2 (v3.3.10): те же настройки, свои значения; по умолчанию — как у 🏃, только порог ±0.04%
+    **_strat_defaults("ethc2", settings.ETHC2_ON, settings.ETHC2_LIVE, settings.ETHC2_COINS, settings.ETHC2_STAKE_USDC,
+                      settings.ETHC2_STAKE_PCT, coins_fn=_chase_coins),
+    "ethc2_from": _sec(31, 120)(max(settings.ETHC_FROM_SEC, settings.ETHC_TO_SEC)),
+    "ethc2_to": _sec(30, 119)(min(settings.ETHC_FROM_SEC, settings.ETHC_TO_SEC)),
+    "ethc2_pmax": _price(settings.ETHC_MAX_PRICE), "ethc2_cross": _range(0.01, 0.4)(settings.ETHC2_CROSS_PCT),
+    "ethc2_lag": _range(0.02, 0.5)(settings.ETHC_LAG), "ethc2_chase": bool(settings.ETHC_CHASE),
+    "ethc2_live_coins": _chase_coins(settings.ETHC2_LIVE_COINS),
     "ethc_from": _sec(31, 120)(max(settings.ETHC_FROM_SEC, settings.ETHC_TO_SEC)),
     "ethc_to": _sec(30, 119)(min(settings.ETHC_FROM_SEC, settings.ETHC_TO_SEC)),
     "ethc_pmax": _price(settings.ETHC_MAX_PRICE),
@@ -241,17 +242,18 @@ _CASTERS = {
     "ethv_edge": _range(0.01, 0.5),
     "ethc_from": _sec(31, 120), "ethc_to": _sec(30, 119), "ethc_pmax": _price, "ethc_cross": _range(0.01, 0.4),
     "ethc_lag": _range(0.02, 0.5), "ethc_chase": _bool, "ethc_live_coins": _chase_coins,
-    "ethc_cross2": _cross2,
+    "ethc2_from": _sec(31, 120), "ethc2_to": _sec(30, 119), "ethc2_pmax": _price, "ethc2_cross": _range(0.01, 0.4),
+    "ethc2_lag": _range(0.02, 0.5), "ethc2_chase": _bool, "ethc2_live_coins": _chase_coins,
 }
 for _p in STRATS:
     _CASTERS.update({f"{_p}_on": _bool, f"{_p}_live": _bool, f"{_p}_stake": _stake, f"{_p}_mode": _mode,
-                     f"{_p}_pct": _pct, f"{_p}_coins": (_eth_only if _p == "ethv" else _chase_coins if _p == "ethc"
+                     f"{_p}_pct": _pct, f"{_p}_coins": (_eth_only if _p == "ethv" else _chase_coins if _p in ("ethc", "ethc2")
                                                          else _coins_csv)})
 
 _state: dict = dict(_DEFAULTS)
 
 
-MIGRATIONS = ("migr_safe_price_1213", "migr_follow_auto_1215", "migr_ethc_btc_1217")
+MIGRATIONS = ("migr_safe_price_1213", "migr_follow_auto_1215", "migr_ethc_btc_1217", "migr_ethc2_1218")
 OLD_FOLLOW_SIZES = (50.0, 75.0)          # размеры старого списка по умолчанию — он так не ставит (разбор 15.12)
 
 
@@ -299,6 +301,30 @@ def _migrate(stored: dict) -> None:
         if "ethc_coins" in stored and "btc" not in coins("ethc"):
             set("ethc_coins", coins("ethc") + ["btc"])
         storage.set_setting("migr_ethc_btc_1217", 1)
+    if "migr_ethc2_1218" not in stored:
+        # 🏃 второй порог v3.3.9 (ethc_cross2, только тест, остальное — как у 🏃) → отдельная стратегия 🏃 Погоня-2
+        # (ethc2). Берёт порог и текущие настройки 🏃 (окно, цена, отставание, догон, ставка) — тест идёт дальше так же;
+        # «нет» (0) — выключена. Реал у 🏃-2 выключен, пока не включишь.
+        for k in ("from", "to", "pmax", "lag", "chase", "stake", "mode", "pct"):
+            if f"ethc_{k}" in stored:
+                _try_set(f"ethc2_{k}", get(f"ethc_{k}"))
+        if "ethc_cross2" in stored:
+            try:
+                v = float(stored["ethc_cross2"] or 0)
+            except (TypeError, ValueError):
+                v = float(settings.ETHC2_CROSS_PCT)
+            if v > 0:
+                _try_set("ethc2_cross", v)
+            else:
+                set("ethc2_on", False)
+        storage.set_setting("migr_ethc2_1218", 1)
+
+
+def _try_set(key: str, value) -> None:
+    try:
+        set(key, value)
+    except (TypeError, ValueError):
+        pass
 
 
 set_ = builtins.set          # в модуле есть своя функция set(key, value)

@@ -219,6 +219,35 @@ CREATE TABLE IF NOT EXISTS hf_windows (
 );
 """
 
+# v3.3.10: здоровье бота раз в минуту — по строке на сокет ленты биржи (health.py). Отдельный файл health.db рядом с
+# базой: новая таблица в основной базе сделала бы её «чужой» для прошлых версий (откат на v3.3.9 завёл бы пустую базу).
+HEALTH_DB_NAME = "health.db"
+_HEALTH_SCHEMA = """CREATE TABLE IF NOT EXISTS health (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    ts INTEGER NOT NULL,
+    lane TEXT NOT NULL,
+    up INTEGER,
+    tokens INTEGER,
+    msgs INTEGER,
+    lag_p50 REAL,
+    lag_p90 REAL,
+    lag_max REAL,
+    base_ms REAL,
+    connects INTEGER,
+    lag_reconnects INTEGER,
+    cpu_pct REAL,
+    loop_p50 REAL,
+    loop_p90 REAL,
+    loop_max REAL,
+    load1 REAL,
+    throttled_pct REAL,
+    cpu_limit REAL
+);
+CREATE INDEX IF NOT EXISTS idx_health_ts ON health(ts);
+"""
+HEALTH_COLUMNS = ["ts", "lane", "up", "tokens", "msgs", "lag_p50", "lag_p90", "lag_max", "base_ms", "connects",
+                  "lag_reconnects", "cpu_pct", "loop_p50", "loop_p90", "loop_max", "load1", "throttled_pct", "cpu_limit"]
+
 # Колонки, добавленные после первой версии: у базы со старой схемой — ALTER TABLE при запуске
 TRADE_GUARD_COLUMNS = ("plan_rest", "part2_usdc", "part2_price", "part2_t_left", "hedge_usdc", "hedge_shares",
                        "hedge_price", "hedge_fee", "hedge_t_left")
@@ -226,7 +255,12 @@ TRADE_LATER_COLUMNS = ("z",)                                   # 🛡 Сейф: 
 LOCK_LATER_COLUMNS = (("strategy", "TEXT"), ("z", "REAL"), ("z_fast", "REAL"),   # попытки 🛡 — в той же таблице
                       # v3.3.6 (⚡ и все реальные ордера): стакан прямо перед отправкой — лучший ask, объём на нём (акций),
                       # возраст стакана (мс) — видно, ушла ли цена ещё до ордера или стакан был старый
-                      ("ask_send", "REAL"), ("ask_size", "REAL"), ("book_age_ms", "REAL"))
+                      ("ask_send", "REAL"), ("ask_size", "REAL"), ("book_age_ms", "REAL"),
+                      # v3.3.10 — разбор «не исполнился»: 3 лучших уровня asks перед ордером, на сколько мс наш стакан
+                      # отстаёт от отметок биржи; после отказа — наш стакан, стакан биржи по REST (и через сколько мс
+                      # пришёл), сделки других по токену от −0.5 с до ответа REST
+                      ("asks3", "TEXT"), ("feed_lag_ms", "REAL"), ("ws_asks3_after", "TEXT"), ("rest_asks3", "TEXT"),
+                      ("rest_ms", "REAL"), ("trades_near", "TEXT"))
 _MIGRATIONS = {"windows": (("k_twap", "REAL"), ("end_twap", "REAL")),
                "trades": tuple((c, "REAL") for c in TRADE_GUARD_COLUMNS + TRADE_LATER_COLUMNS),
                "lock_attempts": LOCK_LATER_COLUMNS,
@@ -729,6 +763,34 @@ def follow_export(table: str, since_ts: float = 0) -> list[tuple]:
 
 
 # ------------------------------------------- высокочастотная запись ----
+
+@contextmanager
+def _hconn():
+    path = os.path.join(os.path.dirname(settings.DB_PATH) or ".", HEALTH_DB_NAME)
+    os.makedirs(os.path.dirname(path) or ".", exist_ok=True)
+    conn = sqlite3.connect(path, timeout=30)
+    try:
+        conn.executescript(_HEALTH_SCHEMA)
+        yield conn
+        conn.commit()
+    finally:
+        conn.close()
+
+
+def health_save(rows: list[dict]) -> None:
+    if not rows:
+        return
+    with _hconn() as conn:
+        conn.executemany(f"INSERT INTO health ({', '.join(HEALTH_COLUMNS)}) VALUES "
+                         f"({', '.join('?' for _ in HEALTH_COLUMNS)})", [[r.get(c) for c in HEALTH_COLUMNS] for r in rows])
+        conn.execute("DELETE FROM health WHERE ts < ?", (int(rows[0]["ts"]) - 30 * 86400,))
+
+
+def health_export(since_ts: float = 0) -> list[tuple]:
+    with _hconn() as conn:
+        return conn.execute(f"SELECT {', '.join(HEALTH_COLUMNS)} FROM health WHERE ts >= ? ORDER BY ts, lane",
+                            (int(since_ts),)).fetchall()
+
 
 def hf_save(asset: str, tf: str, start_ts: int, path: str, trades: str) -> None:
     with _conn() as conn:
