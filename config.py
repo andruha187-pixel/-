@@ -277,13 +277,10 @@ class Settings:
     # но ставок мало — пока это только гипотеза.
     ETHC_ON: bool = _get_bool("ETHC_ON", True)
     ETHC_LIVE: bool = _get_bool("ETHC_LIVE", False)
-    # v3.3.8: и BTC (своя таблица «обычной» цены по архиву BTC). Архив, вне выборки: ±0.053% — 2.3 ставки в день, 65%
-    # выигрышей при цене 0.54, +29% на ставку (+16% при входе через 2 с), обе половины в плюсе. Реальные — только по
-    # монетам ETHC_LIVE_COINS (по умолчанию ETH): BTC сначала копит тест вживую.
+    # v3.3.8: и BTC (своя таблица «обычной» цены по архиву BTC). Честный архив (20.10–12.12, лента бота свежая): ±0.053%
+    # — ETH 1.9 ставки в день, 60%, +12% на ставку; BTC 1.5 в день, 62%, +19% (через 2 с — ноль). С 14.12 лента
+    # опаздывает на секунды — свежие цифры архива и теста завышены. Реальные — только по монетам ETHC_LIVE_COINS (ETH).
     ETHC_COINS: str = os.getenv("ETHC_COINS", "eth,btc")
-    # v3.3.9: второй порог отрыва — только тест, рядом с основным (ставки — отдельная стратегия ethc2 в базе). На архиве
-    # BTC ±0.04% — 4.3 ставки в день, +31% на ставку (+23% через 2 с), но порог подобран по тем же данным — проверяем вживую.
-    ETHC_CROSS2_PCT: float = _get_float("ETHC_CROSS2_PCT", 0.04)       # 0 — выключить
     ETHC_LIVE_COINS: str = os.getenv("ETHC_LIVE_COINS", "eth")
     ETHC_FROM_SEC: int = _get_int("ETHC_FROM_SEC", 90)
     ETHC_TO_SEC: int = _get_int("ETHC_TO_SEC", 30)
@@ -300,6 +297,18 @@ class Settings:
     ETHC_PRESIGN_N: int = _get_int("ETHC_PRESIGN_N", 2)
     ETHC_PRESIGN_LEAD_SEC: int = _get_int("ETHC_PRESIGN_LEAD_SEC", 10)
     ETHC_WARM_EVERY_SEC: int = _get_int("ETHC_WARM_EVERY_SEC", 20)
+    # --- 🏃 Погоня-2 (ethc2, v3.3.10) — то же правило с порогом ±0.04%, отдельная стратегия: своя «одна ставка на
+    # окно», свой тест/реал, ставка и монеты; с 🏃 Погоней друг другу не мешают (в окне с сильным рывком могут купить
+    # обе). Окно, цена, отставание и быстрый вход по умолчанию — как у 🏃 (ETHC_*). Честный архив 20.10–12.12
+    # (2 половины): ETH — 3.7 ставки в день, 64%, +14% на ставку (+9% через 2 с); BTC — 3.0 в день, 63%, +16% (через
+    # 2 с — около нуля); порог подобран по тем же данным. Реал выключен, пока не включишь.
+    ETHC2_ON: bool = _get_bool("ETHC2_ON", True)
+    ETHC2_LIVE: bool = _get_bool("ETHC2_LIVE", False)
+    ETHC2_COINS: str = os.getenv("ETHC2_COINS", "eth,btc")
+    ETHC2_LIVE_COINS: str = os.getenv("ETHC2_LIVE_COINS", "eth")
+    ETHC2_CROSS_PCT: float = _get_float("ETHC2_CROSS_PCT", 0.04)
+    ETHC2_STAKE_USDC: float = _get_float("ETHC2_STAKE_USDC", 5.0)
+    ETHC2_STAKE_PCT: float = _get_float("ETHC2_STAKE_PCT", 0.0)
 
     # --- 🔎 Поиск чужих ботов на GitHub (кнопка в «📤 Файлы»). Токен — classic, без галочек; можно и прислать боту ---
     GITHUB_TOKEN: str = os.getenv("GITHUB_TOKEN", "")
@@ -336,6 +345,17 @@ class Settings:
     POLY_PRIVATE_KEY: str = os.getenv("POLY_PRIVATE_KEY", "")
     POLY_FUNDER_ADDRESS: str = os.getenv("POLY_FUNDER_ADDRESS", "")
     USE_LIVE_BOOK_STREAM: bool = _get_bool("USE_LIVE_BOOK_STREAM", True)
+    # v3.3.10 — лента биржи. Разбор 18.12: с 14.12 стакан и сделки приходят к боту с опозданием (медиана 0.8 с, четверть
+    # времени >4.7 с, до 20 с; 13.12 — 25 мс). Пока лента опаздывает, бот видит стакан, которого уже нет: реальные FAK
+    # не исполняются, тест покупает по старым ценам (⚡ и 🏃 с 14.12 на архиве — +40% на ставку против +12–19% до 13.12).
+    # Рынки 5m этих монет — каждый своим сокетом (остальное — общим): «монета:рынок» через запятую, пусто — один сокет.
+    BOOK_WS_LANES: str = os.getenv("BOOK_WS_LANES", "btc:5m,eth:5m")
+    # Не входить (ни тест, ни реал) ⚡ 🎯 🏃 🔒 🛡, если стакан отстаёт от биржи больше чем на столько мс (0 — не проверять)
+    BOOK_MAX_LAG_MS: int = _get_int("BOOK_MAX_LAG_MS", 1000)
+    # Лента сокета опаздывает больше BOOK_LAG_RECONNECT_MS дольше BOOK_LAG_RECONNECT_SEC — переподключиться (очередь у
+    # биржи сбрасывается; без этого опоздание копилось до ~20 с). 0 — не переподключать.
+    BOOK_LAG_RECONNECT_MS: int = _get_int("BOOK_LAG_RECONNECT_MS", 3000)
+    BOOK_LAG_RECONNECT_SEC: float = _get_float("BOOK_LAG_RECONNECT_SEC", 3.0)
     # Комиссия тейкера на акцию: rate × p × (1 − p); BTC 5m/15m — своя ставка
     FEE_BTC_5M: float = _get_float("FEE_BTC_5M", 0.05)
     FEE_OTHER: float = _get_float("FEE_OTHER", 0.01)
