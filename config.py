@@ -356,6 +356,12 @@ class Settings:
     # биржи сбрасывается; без этого опоздание копилось до ~20 с). 0 — не переподключать.
     BOOK_LAG_RECONNECT_MS: int = _get_int("BOOK_LAG_RECONNECT_MS", 3000)
     BOOK_LAG_RECONNECT_SEC: float = _get_float("BOOK_LAG_RECONNECT_SEC", 3.0)
+    # v3.3.12 — стакан «битый» (разбор 20.12: 19.12 01:18 ask UP 0.33 при bid 0.75 — 🏃/🏃-2 «купили» в тесте, реал 10 раз
+    # не исполнился при цене биржи 0.82–0.95). Порядок ленты — по номерам epoch/seq (NEX, с 14.12) всегда; дальше:
+    # после каждого сообщения сверять лучшие цены с best_bid/best_ask биржи, разошлись — пересобрать стакан токена
+    BOOK_BEST_CHECK: bool = _get_bool("BOOK_BEST_CHECK", True)
+    # не входить ⚡ 🎯 🏃 🔒 🛡, если у стороны ask ниже bid или ask UP + ask DOWN < 0.99 (и пересобрать стакан)
+    BOOK_PAIR_CHECK: bool = _get_bool("BOOK_PAIR_CHECK", True)
     # Комиссия тейкера на акцию: rate × p × (1 − p); BTC 5m/15m — своя ставка
     FEE_BTC_5M: float = _get_float("FEE_BTC_5M", 0.05)
     FEE_OTHER: float = _get_float("FEE_OTHER", 0.01)
