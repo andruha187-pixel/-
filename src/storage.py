@@ -245,8 +245,15 @@ _HEALTH_SCHEMA = """CREATE TABLE IF NOT EXISTS health (
 );
 CREATE INDEX IF NOT EXISTS idx_health_ts ON health(ts);
 """
+# v3.3.12 — колонки health.db, добавленные позже (своя база: на главную не влияет): худшее опоздание изменений стакана;
+# за минуту — пропуски номеров ленты, изменения старее снапшота, снапшоты старее нашего номера, расхождения лучших цен с
+# биржей, битые пары по проверке стратегий, просьбы о свежем снапшоте, самое долгое ожидание его (мс), типы сообщений
+HEALTH_LATER_COLUMNS = (("pc_lag_max", "REAL"), ("gaps", "INTEGER"), ("old_deltas", "INTEGER"),
+                        ("stale_snaps", "INTEGER"), ("best_bad", "INTEGER"), ("pair_bad", "INTEGER"),
+                        ("resyncs", "INTEGER"), ("await_max", "REAL"), ("types", "TEXT"))
 HEALTH_COLUMNS = ["ts", "lane", "up", "tokens", "msgs", "lag_p50", "lag_p90", "lag_max", "base_ms", "connects",
-                  "lag_reconnects", "cpu_pct", "loop_p50", "loop_p90", "loop_max", "load1", "throttled_pct", "cpu_limit"]
+                  "lag_reconnects", "cpu_pct", "loop_p50", "loop_p90", "loop_max", "load1", "throttled_pct", "cpu_limit",
+                  *[c for c, _ in HEALTH_LATER_COLUMNS]]
 
 # Колонки, добавленные после первой версии: у базы со старой схемой — ALTER TABLE при запуске
 TRADE_GUARD_COLUMNS = ("plan_rest", "part2_usdc", "part2_price", "part2_t_left", "hedge_usdc", "hedge_shares",
@@ -771,6 +778,10 @@ def _hconn():
     conn = sqlite3.connect(path, timeout=30)
     try:
         conn.executescript(_HEALTH_SCHEMA)
+        have = {r[1] for r in conn.execute("PRAGMA table_info(health)")}
+        for col, typ in HEALTH_LATER_COLUMNS:                 # health.db от v3.3.10/11 — дописать новые колонки
+            if col not in have:
+                conn.execute(f"ALTER TABLE health ADD COLUMN {col} {typ}")
         yield conn
         conn.commit()
     finally:

@@ -178,14 +178,15 @@ def health_day_lines(day: int) -> list[str]:
     for r in rows:
         by.setdefault(r["lane"], []).append(r)
     parts = []
+    from src.health import lane_label, order_text
     for name, rs in sorted(by.items(), key=lambda kv: (kv[0] == "main", kv[0])):
         bad = sum(1 for r in rs if (r["lag_max"] or 0) > 1000)
         worst = max((r["lag_max"] or 0) for r in rs)
         rc = sum(r["lag_reconnects"] or 0 for r in rs)
-        from src.health import lane_label
         label = lane_label(name)
+        order = order_text(rs)
         parts.append(f"{label}: опаздывала >1 с в {bad / len(rs):.0%} минут, худшее {worst / 1000:.0f} с"
-                     + (f", переподключений {rc}" if rc else ""))
+                     + (f", переподключений {rc}" if rc else "") + (f" ({order})" if order else ""))
     cpu = sorted(r["cpu_pct"] for r in rows if r["cpu_pct"] is not None)
     thr = [r["throttled_pct"] for r in rows if r["throttled_pct"] is not None]
     tail = (f"; CPU бота (90% минут) ≤{cpu[min(len(cpu) - 1, int(len(cpu) * 0.9))]:.0f}%" if cpu else "") + (

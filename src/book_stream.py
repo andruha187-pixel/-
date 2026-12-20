@@ -10,6 +10,15 @@
 (wss://ws-subscriptions-clob.polymarket.com/ws/market):
   {"type": "market", "assets_ids": [...], "custom_feature_enabled": true}
   -> event_type: "book" | "price_change" | "tick_size_change" | "last_trade_price"
+
+v3.3.12 — порядок по номерам. С перехода Polymarket на NEX (14.12) у снапшота book и у каждой записи price_change есть
+epoch и seq (номер последнего изменения стакана токена). Живая лента 20.12 (BTC 5m, 3 сокета по 150–230 с): номера по
+токену идут подряд без пропусков; снапшот с тем же номером совпадает с нашим стаканом из изменений 1:1; лучшие цены после
+сообщения совпадают с полями best_bid/best_ask биржи 152 922 из 152 922; но изменения, уже включённые в пришедший раньше
+снапшот, иногда приходят после него (24 за 150 с в тихий час) — без номеров бот применял их поверх снапшота и откатывал
+уровни (фантомные дешёвые ask — «битый» стакан 19.12). Правила (docs.polymarket.com, Market Feed Sequencing): снапшот
+старее нашего номера не применяем; изменения не новее номера пропускаем; пропуск номера, смена epoch, запись без номера —
+пересобираем стакан токена: отписка + подписка → свежий снапшот, до него ничего не применяем и не входим.
 """
 from __future__ import annotations
 import asyncio
@@ -43,6 +52,18 @@ LAG_FRESH_MS = 2000               # последнее сообщение лен
 LAG_BASE_EVERY_MS = 10_000        # «обычная» задержка (сеть + разница часов) пересчитывается не чаще
 LAG_RECONNECT_COOLDOWN_MS = 30_000
 LAG_BASE_MAX_MS = 1000.0
+# v3.3.12 — молчание «шумного» сокета — тоже отставание: раньше сокет, замолчавший дольше LAG_FRESH_MS, считался
+# «без опоздания» (19.12 01:03 стакан BTC простоял 8 с, а 🏃-2 пять раз стрелял по 0.50 при цене биржи 0.72–0.83).
+BUSY_RATE = 20.0                  # сообщений в секунду (за 30 с) — сокет «шумный»
+SILENT_BUSY_MS = 1500             # шумный сокет молчит дольше — стакан отстаёт как минимум на это молчание
+# v3.3.12 — порядок ленты по номерам (epoch/seq, NEX с 14.12; правила — docs.polymarket.com «Market Feed Sequencing»):
+# снапшот старее нашего номера не применяем, изменения не новее номера пропускаем, пропуск номера — стакан по токену
+# пересобираем (отписка + подписка → свежий снапшот), до него изменения не применяем и не входим.
+RESYNC_MIN_GAP_MS = 1000          # повторная просьба о снапшоте по токену — не чаще
+RESYNC_RETRY_MS = 3000            # снапшот не пришёл — просим ещё раз (сторож)
+RESYNC_WAIT_MS = 8000             # а после этого — переподключаем сокет
+RESYNC_BEHIND_MS = 10_000         # пока ждём свежий снапшот — стакан «отстаёт» не меньше (входы закрыты)
+PAIR_SUM_MIN = 0.99               # ask UP + ask DOWN ниже — стакан битый (у живого рынка сумма ≥ 1.00: стороны зеркальны)
 
 
 class _Lane:
@@ -72,6 +93,15 @@ class _Lane:
         self.secs: deque = deque(maxlen=900)   # прошлые секунды (≈15 мин): (секунда, min, max, n, сумма)
         self.base_ms = 0.0
         self.base_at = 0
+        # v3.3.12: опоздание именно изменений стакана (price_change) — худшее за текущую и прошлую секунду: лента может
+        # приходить «вперемешку» (часть сообщений свежая, часть на секунды позже), последнее сообщение этого не видит
+        self.pc = [0, 0.0]                 # [секунда, худшее опоздание price_change в ней]
+        self.pc_secs: deque = deque(maxlen=900)
+        self.last_any_ms = 0               # последнее сообщение любого типа (молчание сокета)
+        self.rate = 0.0                    # сообщений в секунду за последние 30 с (пересчёт раз в секунду)
+        self.rate_at = 0
+        self.cnt: dict[str, int] = {}      # счётчики с запуска: типы сообщений, байты, сбои порядка, пересборки
+        self.waits: deque = deque(maxlen=500)   # (когда пришёл снапшот после пересборки, мс; сколько ждали, мс)
 
     def q(self) -> asyncio.Queue:
         if self.queue is None:
@@ -81,8 +111,18 @@ class _Lane:
 
 _lanes: dict[str, _Lane] = {}
 _lane_of: dict[str, str] = {}     # токен → сокет
+_pair: dict[str, str] = {}        # токен → вторая сторона того же рынка (подписываются парой)
+_resync_req: dict[str, int] = {}  # токен → когда последний раз просили свежий снапшот
 _running = {"on": False}
 _lane_tasks: set = set()          # сильные ссылки на задачи сокетов, созданных на ходу
+
+
+def _bump(asset: str | None, key: str, n: int = 1, ln: "_Lane | None" = None) -> None:
+    """Счётчик сокета токена (для 💓 здоровья): сбои порядка, пересборки и т. п."""
+    if ln is None:
+        ln = _lanes.get(_lane_of.get(asset or "", ""))
+    if ln is not None:
+        ln.cnt[key] = ln.cnt.get(key, 0) + n
 
 
 def lane_names() -> list[str]:
@@ -172,26 +212,113 @@ def _level_map(levels) -> dict[float, float]:
     return out
 
 
-def _apply_snapshot(asset: str, msg: dict) -> None:
-    tick = msg.get("tick_size") or msg.get("tickSize") or _books.get(asset, {}).get("tick_size") or 0.01
+def _seq(obj: dict) -> int | None:
+    raw = obj.get("seq")
+    if raw is None or raw == "":
+        return None
+    try:
+        return int(raw)
+    except (TypeError, ValueError):
+        return None
+
+
+def _apply_snapshot(asset: str, msg: dict) -> bool:
+    """Снапшот book. v3.3.12: старее нашего номера (тот же epoch) — не применяем: иначе свежий стакан откатывался к
+    состоянию секундной давности, а следом пришедшие изменения превращали его в «битый» (ask ниже bid). Пока ждём
+    пересборку (await_ms), номер стоит на последнем применённом изменении — ответ на нашу подписку не старше его.
+    True — применён."""
+    old = _books.get(asset)
+    seq, epoch = _seq(msg), msg.get("epoch")
+    now = now_ms()
+    if (old is not None and seq is not None and old.get("seq") is not None and epoch == old.get("epoch")
+            and seq < old["seq"]):
+        _bump(asset, "stale_snaps")
+        return False
+    if old is not None and old.get("await_ms"):
+        ln = _lanes.get(_lane_of.get(asset, ""))
+        if ln is not None:
+            ln.waits.append((now, now - int(old["await_ms"])))
+    tick = msg.get("tick_size") or msg.get("tickSize") or (old or {}).get("tick_size") or 0.01
     _books[asset] = {
         "bids": _level_map(msg.get("bids")),
         "asks": _level_map(msg.get("asks")),
-        "received_ms": now_ms(),
+        "received_ms": now,
         "tick_size": float(tick),
+        "seq": seq,
+        "epoch": epoch,
+        "await_ms": 0,
     }
+    return True
+
+
+def _num(x) -> float | None:
+    if x is None or x == "":
+        return None
+    try:
+        return float(x)
+    except (TypeError, ValueError):
+        return None
+
+
+def _best_ok(book: dict, srv_bid, srv_ask) -> bool:
+    """Наш лучший bid/ask против лучших цен, которые биржа прислала в последней записи сообщения по токену (после всех
+    записей сообщения они обязаны совпасть — проверено на живой ленте 20.12: 152 922 из 152 922). Пусто у нас — у
+    биржи 0 / 1 / пусто."""
+    sb, sa = _num(srv_bid), _num(srv_ask)
+    bids, asks = book.get("bids") or {}, book.get("asks") or {}
+    if bids:
+        if sb is None or abs(max(bids) - sb) > 1e-9:
+            return False
+    elif sb not in (None, 0.0):
+        return False
+    if asks:
+        if sa is None or abs(min(asks) - sa) > 1e-9:
+            return False
+    elif sa not in (None, 0.0, 1.0):
+        return False
+    return True
 
 
 def _apply_delta(msg: dict) -> list[str]:
-    """Применить изменения уровней. Возвращает токены, которых они коснулись."""
+    """Применить изменения уровней. Возвращает токены, которых они коснулись.
+    v3.3.12 — по номерам (epoch/seq) у каждой записи: до снапшота и не новее нашего номера — пропуск; номер через один,
+    другой epoch или запись без номера у нумерованного стакана — стакан токена пересобираем (до свежего снапшота не
+    применяем ничего). После сообщения — сверка лучших цен с полями best_bid/best_ask биржи."""
     touched: list[str] = []
-    for ch in msg.get("price_changes", []):
+    changes = msg.get("price_changes")
+    if changes is None and isinstance(msg.get("changes"), list):        # старая схема: asset_id у всего сообщения
+        changes = [dict(c, asset_id=msg.get("asset_id")) for c in msg["changes"] if isinstance(c, dict)]
+    best: dict[str, tuple] = {}
+    now = now_ms()
+    for ch in changes or []:
         asset = str(ch.get("asset_id") or "")
         if not asset:
             continue
-        if asset not in touched:
-            touched.append(asset)
-        book = _books.setdefault(asset, {"bids": {}, "asks": {}, "received_ms": now_ms(), "tick_size": 0.01})
+        book = _books.get(asset)
+        if book is None:                         # снапшота ещё нет — по правилам ждём его (раньше стакан собирался из
+            if asset in _lane_of:                # одних изменений и мог так и остаться неполным)
+                _bump(asset, "pre_snap")
+            continue
+        if book.get("await_ms"):
+            continue
+        seq = _seq(ch)
+        if seq is not None and book.get("seq") is not None:
+            be, ce = book.get("epoch"), ch.get("epoch")
+            if be is not None and ce is not None and be != ce:      # издатель перезапустился — номера с нуля
+                _mark_await(asset, "epoch", now)
+                continue
+            if seq <= book["seq"]:
+                _bump(asset, "old_deltas")
+                continue
+            if seq > book["seq"] + 1:
+                _mark_await(asset, "gaps", now)
+                continue
+            book["seq"] = seq
+        elif seq is None and book.get("seq") is not None:
+            _mark_await(asset, "noseq", now)
+            continue
+        elif seq is not None:                    # снапшот был без номера, изменения с номером — начинаем счёт с них
+            book["seq"], book["epoch"] = seq, ch.get("epoch")
         try:
             price = float(ch.get("price"))
             size = float(ch.get("size"))
@@ -203,8 +330,111 @@ def _apply_delta(msg: dict) -> list[str]:
             target.pop(price, None)
         else:
             target[price] = size
-        book["received_ms"] = now_ms()
+        book["received_ms"] = now
+        if asset not in touched:
+            touched.append(asset)
+        if "best_bid" in ch or "best_ask" in ch:
+            best[asset] = (ch.get("best_bid"), ch.get("best_ask"))
+        else:
+            best.pop(asset, None)
+    for asset, (sb, sa) in best.items():
+        book = _books.get(asset)
+        if book is None or book.get("await_ms") or _best_ok(book, sb, sa):
+            continue
+        _bump(asset, "best_bad")
+        if _best_check_on():
+            _mark_await(asset, "best", now)
     return touched
+
+
+def _best_check_on() -> bool:
+    try:
+        from config import settings
+        return bool(getattr(settings, "BOOK_BEST_CHECK", True))
+    except Exception:  # noqa: BLE001
+        return True
+
+
+# ------------------------------------------------------- пересборка стакана (v3.3.12) ----
+
+def _mark_await(asset: str, why: str, now: int | None = None, request: bool = True) -> bool:
+    """Стакан токена больше не верен (пропуск номера, расхождение с биржей, битая пара): не применяем изменения и не
+    входим, пока не придёт свежий снапшот; просим его отпиской+подпиской токена. False — стакана нет."""
+    b = _books.get(asset)
+    if b is None:
+        return False
+    now = now_ms() if now is None else now
+    if not b.get("await_ms"):
+        b["await_ms"] = now
+        _bump(asset, why)
+    if request:
+        _request_snapshot([asset], now)
+    return True
+
+
+def _request_snapshot(assets: list[str], now: int | None = None) -> int:
+    """Отписка + подписка токенов на их сокете: биржа присылает свежий снапшот («later subscribe frame always sends a
+    book snapshot»). Не чаще RESYNC_MIN_GAP_MS по токену; сокет лежит — снапшоты придут при переподключении."""
+    now = now_ms() if now is None else now
+    by_lane: dict[str, list[str]] = {}
+    for a in assets:
+        name = _lane_of.get(a)
+        if name is None or now - _resync_req.get(a, 0) < RESYNC_MIN_GAP_MS:
+            continue
+        _resync_req[a] = now
+        by_lane.setdefault(name, []).append(a)
+    sent = 0
+    for name, ids in by_lane.items():
+        ln = _lanes.get(name)
+        if ln is None or not ln.ready.is_set():
+            continue
+        try:
+            q = ln.q()
+            q.put_nowait({"operation": "unsubscribe", "assets_ids": ids})
+            q.put_nowait({"operation": "subscribe", "assets_ids": ids, "custom_feature_enabled": True})
+        except asyncio.QueueFull:
+            continue
+        _bump(None, "resyncs", len(ids), ln)
+        sent += len(ids)
+    return sent
+
+
+def resync(asset_ids, why: str = "pair_bad") -> int:
+    """Стратегии нашли битый стакан (ask < bid или сумма ask сторон < PAIR_SUM_MIN): пересобрать токены. → сколько."""
+    now = now_ms()
+    marked = [a for a in asset_ids if a and _mark_await(a, why, now, request=False)]
+    _request_snapshot(marked, now)                 # обе стороны — одной отпиской и одной подпиской
+    return len(marked)
+
+
+def awaiting(asset: str) -> bool:
+    """Ждём свежий снапшот по токену (стакан пересобирается) — входить по нему нельзя."""
+    b = _books.get(asset)
+    return bool(b and b.get("await_ms"))
+
+
+def pair_of(asset: str) -> str | None:
+    return _pair.get(asset)
+
+
+def pair_why(asset: str) -> str:
+    """Стакан явно битый: у своей стороны ask ниже bid, или ask обеих сторон в сумме < PAIR_SUM_MIN (у живого рынка
+    стороны зеркальны — сумма ≥ 1.00; по выгрузкам 18–20.12 иначе бывало только у BTC/ETH в часы отставания ленты:
+    19.12 01:18 ask UP 0.33 при bid 0.75 — 🏃 и 🏃-2 «купили» в тесте, реал 10 раз «не исполнился» при цене 0.82–0.95).
+    "" — всё согласовано (или нечего сверять)."""
+    b = _books.get(asset)
+    if not b:
+        return ""
+    asks, bids = b.get("asks") or {}, b.get("bids") or {}
+    if not asks:
+        return ""
+    ask = min(asks)
+    if bids and ask < max(bids) - 1e-9:
+        return "стакан битый (ask ниже bid) — ждём свежий"
+    other = _books.get(_pair.get(asset, ""))
+    if other and other.get("asks") and ask + min(other["asks"]) < PAIR_SUM_MIN - 1e-9:
+        return "стакан битый (ask сторон в сумме < 1) — ждём свежий"
+    return ""
 
 
 def subscribe(asset_ids: list[str], watch_after_ms: int | None = None, lane: str | None = None) -> None:
@@ -217,6 +447,9 @@ def subscribe(asset_ids: list[str], watch_after_ms: int | None = None, lane: str
         for a in asset_ids:
             if a:
                 _lanes[_lane_of.get(a, ln.name)].watch_after[a] = int(watch_after_ms)
+    ids = [a for a in asset_ids if a]
+    if len(ids) == 2 and ids[0] != ids[1]:          # UP и DOWN одного рынка — для сверки пары (pair_why)
+        _pair[ids[0]], _pair[ids[1]] = ids[1], ids[0]
     new_ids = [a for a in asset_ids if a and a not in _lane_of]
     if not new_ids:
         return
@@ -251,6 +484,11 @@ def unsubscribe(asset_ids: list[str]) -> None:
         ln.subscribed_at.pop(a, None)
         ln.watch_after.pop(a, None)
         _books.pop(a, None)
+        _resync_req.pop(a, None)
+        if _pair.get(_pair.get(a, "")) == a:
+            _pair.pop(_pair.pop(a), None)
+        else:
+            _pair.pop(a, None)
         by_lane.setdefault(name, []).append(a)
     for name, removed in by_lane.items():
         ln = _lanes[name]
@@ -263,7 +501,7 @@ def unsubscribe(asset_ids: list[str]) -> None:
 
 # ------------------------------------------------------------------ задержка ленты (v3.3.10) ----
 
-def _note_lag(ln: _Lane, recv_ms: int, server_ms: int | None) -> None:
+def _note_lag(ln: _Lane, recv_ms: int, server_ms: int | None, kind: str = "") -> None:
     if not server_ms:
         return
     lag = float(recv_ms - server_ms)
@@ -276,6 +514,38 @@ def _note_lag(ln: _Lane, recv_ms: int, server_ms: int | None) -> None:
         ln.sec = [sec, lag, lag, 1, lag]
     else:
         cur[1], cur[2], cur[3], cur[4] = min(cur[1], lag), max(cur[2], lag), cur[3] + 1, cur[4] + lag
+    if kind == "price_change":
+        pc = ln.pc
+        if pc[0] != sec:
+            if pc[0]:
+                ln.pc_secs.append((pc[0], pc[1]))
+            ln.pc = [sec, lag]
+        elif lag > pc[1]:
+            pc[1] = lag
+
+
+def _pc_recent_ms(ln: _Lane, now: int) -> float | None:
+    """Худшее опоздание изменений стакана за текущую и прошлую секунду (мс, без вычета обычного); None — их не было."""
+    sec = now // 1000
+    worst = ln.pc[1] if ln.pc[0] and ln.pc[0] >= sec - 1 else None
+    if ln.pc_secs and ln.pc_secs[-1][0] >= sec - 1:
+        last = ln.pc_secs[-1][1]
+        worst = last if worst is None else max(worst, last)
+    return worst
+
+
+def _lane_rate(ln: _Lane, now: int) -> float:
+    """Сообщений (с отметкой биржи) в секунду за последние 30 с — пересчёт не чаще раза в секунду."""
+    if now - ln.rate_at >= 1000 or not ln.rate_at:
+        ln.rate_at = now
+        lo = now // 1000 - 30
+        n = ln.sec[3] if ln.sec[0] > lo else 0
+        for x in reversed(ln.secs):
+            if x[0] <= lo:
+                break
+            n += x[3]
+        ln.rate = n / 30.0
+    return ln.rate
 
 
 def lane_base_ms(ln: _Lane, now: int | None = None) -> float:
@@ -292,20 +562,35 @@ def lane_base_ms(ln: _Lane, now: int | None = None) -> float:
 
 
 def lane_excess_ms(ln: _Lane, now: int | None = None) -> float:
-    """Насколько последнее сообщение сокета опоздало сверх обычного (мс); 0 — нет данных или лента давно молчит."""
+    """Насколько лента сокета опаздывает сверх обычного (мс): последнее сообщение, а v3.3.12 — и худшее изменение стакана
+    за последние 1–2 с; шумный сокет (≥ BUSY_RATE сообщений/с) молчит дольше SILENT_BUSY_MS — опаздывает не меньше этого
+    молчания. 0 — нет данных или тихий сокет давно молчит."""
     now = now_ms() if now is None else now
-    if ln.last_lag_ms is None or now - ln.last_recv_ms > LAG_FRESH_MS:
-        return 0.0
-    return max(0.0, ln.last_lag_ms - lane_base_ms(ln, now))
+    exc = 0.0
+    if ln.last_lag_ms is not None and now - ln.last_recv_ms <= LAG_FRESH_MS:
+        lag = ln.last_lag_ms
+        pc = _pc_recent_ms(ln, now)
+        if pc is not None and pc > lag:
+            lag = pc
+        exc = max(0.0, lag - lane_base_ms(ln, now))
+    if ln.last_any_ms and ln.ready.is_set():
+        silent = now - ln.last_any_ms
+        if silent > SILENT_BUSY_MS and _lane_rate(ln, now) >= BUSY_RATE:
+            exc = max(exc, float(silent))
+    return exc
 
 
 def behind_ms(asset: str, now: int | None = None) -> float:
     """На сколько мс (не меньше) наш стакан токена отстаёт от биржи: опоздание ленты его сокета сверх обычного, а если
-    сокет упал и стакан после переподключения ещё не пришёл — сколько прошло с обрыва. 0 — отставания не видно."""
+    сокет упал и стакан после переподключения ещё не пришёл — сколько прошло с обрыва; стакан пересобирается (v3.3.12) —
+    не меньше RESYNC_BEHIND_MS. 0 — отставания не видно."""
+    now = now_ms() if now is None else now
+    b = _books.get(asset)
+    if b is not None and b.get("await_ms"):
+        return float(max(RESYNC_BEHIND_MS, now - int(b["await_ms"])))
     ln = _lanes.get(_lane_of.get(asset, MAIN))
     if ln is None:
         return 0.0
-    now = now_ms() if now is None else now
     if ln.down_ms:
         b = _books.get(asset)
         if not ln.ready.is_set() or (b is not None and b.get("received_ms", 0) < ln.connected_ms):
@@ -349,12 +634,33 @@ def lane_stats(since_ms: int, now: int | None = None) -> list[dict]:
                                                                  ln.sec[0] * 1000 >= since_ms else [])
         means = sorted(max(0.0, x[4] / x[3] - base) for x in rows)
         worst = sorted(max(0.0, x[2] - base) for x in rows)
+        pcs = [x[1] for x in ln.pc_secs if x[0] * 1000 >= since_ms] + ([ln.pc[1]] if ln.pc[0] and
+                                                                         ln.pc[0] * 1000 >= since_ms else [])
+        waits = [w for t, w in ln.waits if t >= since_ms]
         out.append({"lane": name, "tokens": len(ln.subscribed), "msgs": sum(x[3] for x in rows),
                     "lag_p50": means[len(means) // 2] if means else None,
                     "lag_p90": worst[int(len(worst) * 0.9)] if worst else None,
                     "lag_max": worst[-1] if worst else None, "base_ms": base, "connects": ln.connects,
-                    "lag_reconnects": ln.lag_reconnects, "up": ln.ready.is_set()})
+                    "lag_reconnects": ln.lag_reconnects, "up": ln.ready.is_set(),
+                    # v3.3.12: худшее опоздание изменений стакана, счётчики с запуска (здоровье берёт разницу за минуту),
+                    # самое долгое ожидание свежего снапшота после пересборки
+                    "pc_lag_max": max(0.0, max(pcs) - base) if pcs else None, "cnt": dict(ln.cnt),
+                    "await_max": max(waits) if waits else None})
     return out
+
+
+CNT_TYPES = (("price_change", "pc"), ("last_trade_price", "ltp"), ("book", "book"), ("best_bid_ask", "bba"))
+
+
+def types_text(cnt: dict) -> str:
+    """Счётчики типов сообщений за период → «pc 81920 · ltp 2628 · book 2356 · bba 1212 · др 10 · 121.7 МБ»."""
+    parts = [f"{short} {cnt.get('t:' + full, 0)}" for full, short in CNT_TYPES if cnt.get("t:" + full)]
+    other = sum(v for k, v in cnt.items() if k.startswith("t:") and k[2:] not in {f for f, _ in CNT_TYPES})
+    if other:
+        parts.append(f"др {other}")
+    if cnt.get("bytes"):
+        parts.append(f"{cnt['bytes'] / 1e6:.1f} МБ")
+    return " · ".join(parts)
 
 
 def get_book(asset: str) -> dict | None:
@@ -461,19 +767,34 @@ def _missing_books(ts: int, ln: _Lane | None = None) -> list[str]:
             and ts - max(x.subscribed_at.get(a, ts), x.watch_after.get(a, 0)) > WATCHDOG_NO_DATA_MS]
 
 
+def _awaiting_on(ln: _Lane) -> list[str]:
+    return [a for a in ln.subscribed if (_books.get(a) or {}).get("await_ms")]
+
+
 async def _watchdog(ws, ln: _Lane) -> None:
     """Страховка на случай, если сервер всё равно не прислал стакан по новому
     токену: переподключаемся — при коннекте уходит стартовое сообщение с
-    ПОЛНЫМ списком подписки, и снапшоты приходят заново."""
+    ПОЛНЫМ списком подписки, и снапшоты приходят заново. v3.3.12: то же, если стакан пересобирается дольше
+    RESYNC_WAIT_MS; раньше — раз в RESYNC_RETRY_MS повторная просьба о снапшоте."""
     while True:
         await asyncio.sleep(3)
         ts = now_ms()
         missing = _missing_books(ts, ln)
-        if missing and ts - ln.forced_ms > WATCHDOG_MIN_INTERVAL_MS:
+        waiting = _awaiting_on(ln)
+        stuck = [a for a in waiting if ts - int(_books[a]["await_ms"]) > RESYNC_WAIT_MS]
+        if (missing or stuck) and ts - ln.forced_ms > WATCHDOG_MIN_INTERVAL_MS:
             ln.forced_ms = ts
-            log.warning("Нет стакана по %d токенам после подписки (сокет %s) — переподключаю WS", len(missing), ln.name)
+            if missing:
+                log.warning("Нет стакана по %d токенам после подписки (сокет %s) — переподключаю WS", len(missing),
+                            ln.name)
+            else:
+                log.warning("Стакан по %d токенам не пересобрался за %d с (сокет %s) — переподключаю WS", len(stuck),
+                            RESYNC_WAIT_MS // 1000, ln.name)
             await ws.close()
             return
+        retry = [a for a in waiting if ts - _resync_req.get(a, 0) >= RESYNC_RETRY_MS]
+        if retry:
+            _request_snapshot(retry, ts)
 
 
 def _handle_message(msg: dict, recv_ms: int | None = None) -> None:
@@ -484,8 +805,7 @@ def _handle_message(msg: dict, recv_ms: int | None = None) -> None:
     touched: list[str] = []
     if event_type == "book":
         asset = str(msg.get("asset_id") or "")
-        if asset:
-            _apply_snapshot(asset, msg)
+        if asset and _apply_snapshot(asset, msg):
             touched = [asset]
     elif event_type == "price_change":
         touched = _apply_delta(msg)
@@ -553,6 +873,7 @@ async def _run_lane(ln: _Lane) -> None:
                 for a in list(ln.subscribed):
                     ln.subscribed_at[a] = ts0
                 ln.connected_ms, ln.over_since, ln.last_lag_ms = ts0, None, None   # опоздание старого сокета — забыть
+                ln.pc, ln.last_any_ms = [0, 0.0], ts0
                 ln.connects += 1
                 ln.ready.set()             # до отправки: токен, подписанный, пока она идёт, уйдёт следом через очередь
                 _ws_ready.set()
@@ -561,10 +882,13 @@ async def _run_lane(ln: _Lane) -> None:
                 sender_task = asyncio.create_task(_sender(ws, ln))
                 watchdog_task = asyncio.create_task(_watchdog(ws, ln))
                 try:
+                    cnt = ln.cnt
                     async for raw in ws:
                         if not raw or raw == "PONG":
                             continue
                         recv_ms = now_ms()
+                        ln.last_any_ms = recv_ms
+                        cnt["bytes"] = cnt.get("bytes", 0) + len(raw)
                         try:
                             parsed = json.loads(raw)
                         except (json.JSONDecodeError, ValueError) as exc:
@@ -582,8 +906,11 @@ async def _run_lane(ln: _Lane) -> None:
                         messages = parsed if isinstance(parsed, list) else [parsed]
                         for msg in messages:
                             if isinstance(msg, dict):
-                                if msg.get("event_type") != "book":   # снапшот может нести время прошлого изменения
-                                    _note_lag(ln, recv_ms, _server_ms(msg))
+                                et = msg.get("event_type")
+                                key = "t:" + str(et)
+                                cnt[key] = cnt.get(key, 0) + 1
+                                if et != "book":   # снапшот может нести время прошлого изменения
+                                    _note_lag(ln, recv_ms, _server_ms(msg), et)
                                 _handle_message(msg, recv_ms)
                         if _lag_reconnect_due(ln, recv_ms):
                             log.warning("Лента биржи (сокет %s) опаздывает на %.1f с — переподключаю", ln.name,

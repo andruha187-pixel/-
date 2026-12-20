@@ -8,6 +8,11 @@
   опоздание ленты сверх обычного (медиана, 90-й процентиль, максимум, мс), сообщений, подключений, переподключений из-за
   опоздания; занятость цикла (на сколько опаздывает таймер 100 мс), CPU процесса (% одного ядра), нагрузка сервера (load
   за 1 мин), троттлинг CPU контейнера (% времени), лимит CPU контейнера (ядер).
+v3.3.12 — ещё: худшее опоздание именно изменений стакана (pc_lag_max), сбои порядка ленты по номерам epoch/seq (gaps —
+пропуски, old_deltas — изменения, пришедшие после уже включившего их снапшота, stale_snaps — снапшоты старее нашего
+номера), best_bad — наш лучший bid/ask разошёлся с присланным биржей, pair_bad — стратегия нашла битую пару (ask ниже
+bid или сумма ask сторон < 0.99), resyncs — просьбы о свежем снапшоте, await_max — самое долгое его ожидание (мс),
+types — сколько сообщений каких типов и мегабайт пришло за минуту.
 """
 from __future__ import annotations
 import asyncio
@@ -77,8 +82,9 @@ def _pct(xs: list[float], q: float) -> float | None:
     return ys[min(len(ys) - 1, int(len(ys) * q))]
 
 
-def snapshot(now: float | None = None) -> list[dict]:
-    """Строки за прошедшую минуту (по одной на сокет) и сброс счётчиков."""
+def snapshot(now: float | None = None, keep: bool = True) -> list[dict]:
+    """Строки за прошедшую минуту (по одной на сокет) и сброс счётчиков. keep=False — только отметки (запуск бота:
+    сокетов ещё может не быть, а первая минута — с загрузкой; в сводку не идёт)."""
     now = time.time() if now is None else now
     wall, cpu, thr = time.monotonic(), time.process_time(), throttled_usec()
     dw = wall - _mark["wall"] if _mark["wall"] is not None else None
@@ -98,12 +104,22 @@ def snapshot(now: float | None = None) -> list[dict]:
     rows = []
     for st in book_stream.lane_stats(int((now - FLUSH_SEC) * 1000), int(now * 1000)):
         name = st["lane"]
+        cnt, prev = st.get("cnt") or {}, _mark.setdefault("cnt", {}).get(name, {})
+        d = {k: v - prev.get(k, 0) for k, v in cnt.items()}
+        _mark["cnt"][name] = dict(cnt)
         rows.append(dict(common, lane=name, up=int(st["up"]), tokens=st["tokens"], msgs=st["msgs"],
                          lag_p50=_r(st["lag_p50"]), lag_p90=_r(st["lag_p90"]), lag_max=_r(st["lag_max"]),
                          base_ms=_r(st["base_ms"]), connects=st["connects"] - _mark["conn"].get(name, 0),
-                         lag_reconnects=st["lag_reconnects"] - _mark["lagrc"].get(name, 0)))
+                         lag_reconnects=st["lag_reconnects"] - _mark["lagrc"].get(name, 0),
+                         # v3.3.12: порядок ленты и пересборки стакана за минуту
+                         pc_lag_max=_r(st.get("pc_lag_max")),
+                         gaps=d.get("gaps", 0) + d.get("epoch", 0) + d.get("noseq", 0),
+                         old_deltas=d.get("old_deltas", 0), stale_snaps=d.get("stale_snaps", 0),
+                         best_bad=d.get("best_bad", 0), pair_bad=d.get("pair_bad", 0), resyncs=d.get("resyncs", 0),
+                         await_max=_r(st.get("await_max")), types=book_stream.types_text(d)))
         _mark["conn"][name], _mark["lagrc"][name] = st["connects"], st["lag_reconnects"]
-    _recent.append({"common": common, "lanes": rows})
+    if keep:
+        _recent.append({"common": common, "lanes": rows})
     return rows
 
 
@@ -112,7 +128,7 @@ def _r(x, nd: int = 1):
 
 
 async def run_forever() -> None:
-    snapshot()                                   # отметки для первой минуты
+    snapshot(keep=False)                         # отметки для первой минуты (v3.3.11: в сводку не идёт)
     last = time.monotonic()
     while True:
         t0 = time.perf_counter()
@@ -137,7 +153,7 @@ def lane_label(name: str) -> str:
 def lines(minutes: int = 10) -> list[str]:
     """Сводка за последние minutes минут для экранов: опоздание ленты по сокетам, CPU, цикл, троттлинг."""
     recent = list(_recent)[-minutes:]
-    if not recent:
+    if not recent or not any(m["lanes"] for m in recent):
         return ["📡 Лента биржи: сводка будет через минуту после запуска"]
     by_lane: dict[str, list[dict]] = {}
     for m in recent:
@@ -151,14 +167,17 @@ def lines(minutes: int = 10) -> list[str]:
         label = lane_label(name)
         parts.append(f"{label} — обычно +{(p50 or 0) / 1000:.1f} с, худшее +{worst / 1000:.1f} с"
                      + (f", переподключений {rc}" if rc else ""))
+    out = [f"📡 Лента биржи за {len(recent)} мин (опоздание сверх обычного): " + "; ".join(parts)]
+    order = order_text([r for rs in by_lane.values() for r in rs])
+    if order:
+        out.append("🧩 Порядок ленты: " + order)
     c = recent[-1]["common"]
-    cpus = [m["common"]["cpu_pct"] for m in recent if m["common"]["cpu_pct"] is not None]
+    cpus = sorted(m["common"]["cpu_pct"] for m in recent if m["common"]["cpu_pct"] is not None)
     thr = [m["common"]["throttled_pct"] for m in recent if m["common"]["throttled_pct"] is not None]
     loops = [m["common"]["loop_p90"] for m in recent if m["common"]["loop_p90"] is not None]
-    out = [f"📡 Лента биржи за {len(recent)} мин (опоздание сверх обычного): " + "; ".join(parts)]
     tail = []
     if cpus:
-        tail.append(f"CPU бота {max(cpus):.0f}% ядра")
+        tail.append(f"CPU бота обычно {cpus[len(cpus) // 2]:.0f}% ядра, до {cpus[-1]:.0f}%")
     if c.get("cpu_limit"):
         tail.append(f"лимит контейнера {c['cpu_limit']:g} ядра")
     if thr and max(thr) > 0.5:
@@ -166,12 +185,28 @@ def lines(minutes: int = 10) -> list[str]:
     if loops:
         tail.append(f"цикл опаздывает до {max(loops):.0f} мс")
     if c.get("load1") is not None:
-        tail.append(f"нагрузка сервера {c['load1']:g}")
+        cores = os.cpu_count()
+        tail.append(f"нагрузка сервера {c['load1']:g}" + (f" (ядер {cores}: больше {cores} — очередь на CPU)"
+                                                          if cores else ""))
     if tail:
         out.append("🖥 " + ", ".join(tail))
     return out
 
 
+ORDER_FIELDS = (("gaps", "пропусков номеров"), ("stale_snaps", "старых снапшотов"), ("best_bad", "расхождений с биржей"),
+                ("pair_bad", "битых пар"), ("resyncs", "пересборок"))
+
+
+def order_text(rows: list[dict]) -> str:
+    """v3.3.12: сбои порядка ленты по строкам здоровья → «пропусков номеров 2, пересборок 3; ждали до 0.4 с» ("" — сбоев
+    не было). «Старые изменения» (пришли после снапшота, уже их включившего) — обычное дело, их не показываем."""
+    parts = [f"{label} {n}" for key, label in ORDER_FIELDS if (n := sum(int(r.get(key) or 0) for r in rows))]
+    waits = [r["await_max"] for r in rows if r.get("await_max") is not None]
+    if not parts:
+        return ""
+    return ", ".join(parts) + (f"; свежий снапшот ждали до {max(waits) / 1000:.1f} с" if waits else "")
+
+
 def worst_lag_ms(minutes: int = 10) -> float:
     """Худшее опоздание ленты (мс сверх обычного) за последние минуты — для предупреждения на главном экране."""
-    return max((r["lag_max"] or 0) for m in list(_recent)[-minutes:] for r in m["lanes"]) if _recent else 0.0
+    return max((r["lag_max"] or 0 for m in list(_recent)[-minutes:] for r in m["lanes"]), default=0.0)

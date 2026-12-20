@@ -360,11 +360,20 @@ def _fresh_price(asset: str, now: float) -> float | None:
 
 def lag_why(token: str) -> str:
     """v3.3.10: стакан отстаёт от биржи больше BOOK_MAX_LAG_MS — не входим (ни тест, ни реал): цен в нём уже нет —
-    реальный FAK не исполнится, а тест «купил» бы по старой цене (так с 14.12 и завышался тест ⚡/🏃)."""
+    реальный FAK не исполнится, а тест «купил» бы по старой цене (так с 14.12 и завышался тест ⚡/🏃).
+    v3.3.12: и пока стакан токена пересобирается после сбоя ленты, и если он явно битый (ask ниже bid, ask сторон в сумме
+    < 0.99) — тогда же просим свежий снапшот обеих сторон."""
+    if book_stream.awaiting(token):
+        return "стакан пересобирается после сбоя ленты"
     lim = float(getattr(settings, "BOOK_MAX_LAG_MS", 0) or 0)
-    if lim <= 0:
-        return ""
-    return f"лента биржи отстаёт больше {lim / 1000:g} с" if book_stream.behind_ms(token) > lim else ""
+    if lim > 0 and book_stream.behind_ms(token) > lim:
+        return f"лента биржи отстаёт больше {lim / 1000:g} с"
+    if getattr(settings, "BOOK_PAIR_CHECK", True):
+        why = book_stream.pair_why(token)
+        if why:
+            book_stream.resync([token, book_stream.pair_of(token)])
+            return why
+    return ""
 
 
 def _ask(token: str, max_age_ms: int) -> tuple[float | None, str]:
