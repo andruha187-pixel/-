@@ -13,6 +13,8 @@ v3.3.12 — ещё: худшее опоздание именно изменен�
 номера), best_bad — наш лучший bid/ask разошёлся с присланным биржей, pair_bad — стратегия нашла битую пару (ask ниже
 bid или сумма ask сторон < 0.99), resyncs — просьбы о свежем снапшоте, await_max — самое долгое его ожидание (мс),
 types — сколько сообщений каких типов и мегабайт пришло за минуту.
+v3.3.13 — price: кто даёт цену по каждой монете («chainlink» или «exch» — биржи) и точность бирж: обычная / худшая ошибка
+сверки со страйком Polymarket за 3 ч, % / сколько сверок.
 """
 from __future__ import annotations
 import asyncio
@@ -118,6 +120,9 @@ def snapshot(now: float | None = None, keep: bool = True) -> list[dict]:
                          best_bad=d.get("best_bad", 0), pair_bad=d.get("pair_bad", 0), resyncs=d.get("resyncs", 0),
                          await_max=_r(st.get("await_max")), types=book_stream.types_text(d)))
         _mark["conn"][name], _mark["lagrc"][name] = st["connects"], st["lag_reconnects"]
+    if rows:
+        from src import exch_feed
+        rows[0]["price"] = exch_feed.health_text()
     if keep:
         _recent.append({"common": common, "lanes": rows})
     return rows
@@ -193,13 +198,14 @@ def lines(minutes: int = 10) -> list[str]:
     return out
 
 
-ORDER_FIELDS = (("gaps", "пропусков номеров"), ("stale_snaps", "старых снапшотов"), ("best_bad", "расхождений с биржей"),
-                ("pair_bad", "битых пар"), ("resyncs", "пересборок"))
+# stale_snaps (снапшоты старее нашего номера) — обычное дело, их десятки тысяч в день: пропускаем молча, видно только в csv
+ORDER_FIELDS = (("gaps", "пропусков номеров"), ("best_bad", "расхождений с биржей"), ("pair_bad", "битых пар"),
+                ("resyncs", "пересборок"))
 
 
 def order_text(rows: list[dict]) -> str:
     """v3.3.12: сбои порядка ленты по строкам здоровья → «пропусков номеров 2, пересборок 3; ждали до 0.4 с» ("" — сбоев
-    не было). «Старые изменения» (пришли после снапшота, уже их включившего) — обычное дело, их не показываем."""
+    не было). «Старые» изменения и снапшоты (их уже перекрыли более новые) — обычное дело, их не показываем."""
     parts = [f"{label} {n}" for key, label in ORDER_FIELDS if (n := sum(int(r.get(key) or 0) for r in rows))]
     waits = [r["await_max"] for r in rows if r.get("await_max") is not None]
     if not parts:

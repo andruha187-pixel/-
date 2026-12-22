@@ -27,11 +27,12 @@ log = logging.getLogger("telegram")
 
 _app: Application | None = None
 TG_TEXT_LIMIT = 4096
+chainlink_feed.NO_PRICE_EFFECT = "⚡ 🎯 🏃 🔒 🛡 не входят"       # 👣 и ⛓ работают и без неё (по сделкам кошелька)
 _await: dict = {"kind": None}
 BACK = Btn("◀️ Назад", callback_data="m")
 STAKE_PRESETS = {"imp": (3, 5, 10, 20), "lock": (5, 10, 20, 50), "follow": (5, 10, 20, 50), "safe": (5, 10, 20, 50),
                  "followc": (5, 10, 20, 50),
-                 "ethv": (5, 10, 20), "ethc": (5, 10, 20), "ethc2": (5, 10, 20)}
+                 "ethv": (5, 10, 20), "ethc": (5, 10, 20), "ethc2": (5, 10, 20), "ethc3": (5, 10, 20)}
 PCT_PRESETS = {"safe": (10, 20)}             # кнопки «% банка» (у остальных — только ✏️)
 STOP_PRESETS = (0, 25, 50, 100)
 
@@ -63,6 +64,16 @@ BACKTEST = {
              "🏃 (≈1.3 окна в день на монету) — обе ставки +23…27%: если обе в реале по одной монете, там ставка "
              "двойная. Окна, где входит только ±0.04: +8–9%; только ±0.053: −10% (мало случаев). Порог подобран по тем "
              "же данным. Тест 17–18.12 (11 ставок, 9 выиграли) завышен опозданием ленты.",
+    "ethc3": "То же правило, что у 🏃-2, но цена — Binance прямо сейчас, а не с задержкой ~2 с, как у 🏃 и 🏃-2. Разбор "
+             "22.12: архив 20.10–30.11 и 18–21.12 (дни, когда лента была свежей), пересечение — по каждой сделке Binance, "
+             "покупка — по стакану через 0.2–0.8 с: BTC за 118–30 с — 124 покупки, 76% выигрышей при цене 0.54, +49 ±11% "
+             "на ставку; ETH за 90–30 с — 40, 72% при 0.56, +32 ±14% (раньше 90 с у ETH — около нуля). Если купить на ~2 с "
+             "позже — BTC +19 ±24%.\n"
+             "Главное — скорость: рынок догоняет Binance за 0.2–0.5 с, и у 58% сигналов BTC и 75% ETH цена к приходу "
+             "ордера уже ушла. Поэтому тест честный: покупает не по цене сигнала, а по стакану через 0.25 с (реальный "
+             "ордер идёт ~0.18 с), с теми же повторами, что у реального; не досталось — «не успел», это не ставка. "
+             "Порог и участок подобраны по тем же данным — вживую может быть хуже: за 18–21.12 отдельно — 19 покупок, 12 "
+             "выиграли, BTC около нуля.",
     "followc": "Тот же кошелёк hanbaoji888, что у 👣, но без угадывания: бот подписан на события его сделок в "
                "блокчейне Polygon (биржа Polymarket пишет каждую сделку событием OrderFilled). Разбор 15.12: время его "
                "сделки в блокчейне отстаёт от потока биржи на 0.6 с в медиане (95% — до 1.5 с), а публичная история — "
@@ -140,9 +151,7 @@ def strat_line(p: str) -> str:
 def warnings() -> list[str]:
     now = time.time()
     out = []
-    if not any(chainlink_feed.latest(a, now)[0] is not None and (chainlink_feed.latest(a, now)[1] or 99) < 30
-               for a in settings.ASSETS):
-        out.append("⚠️ Нет свежей цены Chainlink — ставок не будет.")
+    out.append(chainlink_feed.price_line(now))           # v3.3.13: откуда цена и насколько точна (или почему её нет)
     if not any(atr_feed.get(a, now) for a in settings.ASSETS):
         out.append("⚠️ Нет ATR с Binance — ⚡ Импульс не войдёт.")
     if not settings.USE_LIVE_BOOK_STREAM:
@@ -208,6 +217,8 @@ PARAMS = {
              ("chase", "🏃 Догон"), ("lcoins", "💰 Реал")),
     "ethc2": (("win", "⏱ Окно"), ("pmax", "💲 Цена до"), ("cross", "📏 Отрыв %"), ("lag", "📉 Отставание"),
               ("chase", "🏃 Догон"), ("lcoins", "💰 Реал")),
+    "ethc3": (("win", "⏱ Окно BTC"), ("wineth", "⏱ Окно ETH"), ("pmax", "💲 Цена до"), ("cross", "📏 Отрыв %"),
+              ("lag", "📉 Отставание"), ("chase", "🏃 Догон"), ("lcoins", "💰 Реал")),
     "lock": (("win", "⏱ Окно"), ("price", "💲 Цена"), ("gap", "📏 Зазор"), ("tries", "🔁 Попытки")),
     "safe": (("rules", "📶 Пороги Z"), ("price", "💲 Цена"), ("long", "📏 Раньше 15 с"), ("tries", "🔁 Ордеров"),
              ("fast", "⚡ Биржи")),
@@ -252,6 +263,16 @@ PROMPTS = {
                          "купят обе (двойная ставка).",
     ("ethc2", "chase"): "✏️ 🏃 Догон 🏃-2: «да» — реальный ордер сразу с потолком «💲 Цена до», ордера готовые; «нет» — "
                         "цена сигнала + 1¢.",
+    ("ethc3", "win"): "✏️ Участок 🏃-3 по BTC — секунд до конца окна: «118-30» (на архиве плюс на всём участке; ближе к "
+                      "концу — больше: за 90–30 с +77%, за 118–91 с +20%).",
+    ("ethc3", "wineth"): "✏️ Участок 🏃-3 по ETH — секунд до конца окна: «90-30» (раньше 90 с на архиве — около нуля).",
+    ("ethc3", "pmax"): "✏️ Самая высокая цена стороны 🏃-3 — «0.65» (на архиве BTC по 0.65–0.70 — ещё +17%, дальше меньше).",
+    ("ethc3", "cross"): "✏️ Отрыв 🏃-3, % — «0.04». На архиве 0.03 — сигналов больше, но прибыль на ставку меньше.",
+    ("ethc3", "lag"): "✏️ Отставание 🏃-3: насколько цена стороны ниже обычной при таком отрыве — «0.10».",
+    ("ethc3", "lcoins"): "✏️ По каким монетам 🏃-3 ставит РЕАЛЬНО, когда она 🔴 (остальные включённые — тест): «eth», «btc», "
+                         "«eth,btc» или «нет». Если 🏃 или 🏃-2 в реале по той же монете — в одном окне могут купить обе.",
+    ("ethc3", "chase"): "✏️ 🏃 Догон 🏃-3: «да» — реальный ордер сразу с потолком «💲 Цена до», ордера готовые (так же "
+                        "считает и тест); «нет» — цена сигнала + 1¢.",
     ("lock", "win"): "✏️ Участок входа 🔒 — секунд до конца окна 5m: «15-6». На архиве лучше всего 15–6 (с 18 с уже хуже).",
     ("lock", "price"): "✏️ Цена лидера 🔒: «0.95-0.98». Верхняя граница — потолок ордера (по ней подписываем заранее).",
     ("lock", "gap"): "✏️ Зазор 🔒: насколько прогноз итоговой средней должен отличаться от средней на старте, % — например "
@@ -311,7 +332,9 @@ PROMPTS = {
 
 def _chase_current(p: str) -> dict:
     g = runtime_state.get
-    return {(p, "win"): f"{g(f'{p}_from')}–{g(f'{p}_to')} с", (p, "pmax"): f"{g(f'{p}_pmax'):.2f}",
+    win = lambda a: "{:g}–{:g} с".format(*S.chase_win(p, a))  # noqa: E731
+    return {(p, "win"): win("btc"), **({(p, "wineth"): win("eth")} if p in S.QUICK else {}),
+            (p, "pmax"): f"{g(f'{p}_pmax'):.2f}",
             (p, "cross"): f"±{g(f'{p}_cross'):g}%", (p, "lag"): f"{g(f'{p}_lag'):.2f}",
             (p, "lcoins"): (", ".join(a.upper() for a in S.live_coins(p)) or "ни одной — только тест"),
             (p, "chase"): (f"да — реальный ордер сразу с потолком {S.live_cap(p):.2f}, ордера готовые"
@@ -408,24 +431,34 @@ def strat_text(p: str, head: str = "") -> str:
             lines.append("Предподпись ордеров: " + presign.status_text(settings.IMP_PRESIGN if p == "imp"
                                                                         else settings.ETHC_PRESIGN))
         lines += S.imp_lines() if p == "imp" else S.ethc_lines(p=p)
+    if p in S.QUICK:
+        lines += S.quick_split_lines(p=p)
+        lines.append("Цена Binance сейчас: " + ", ".join(
+            f"{a.upper()} " + ("нет" if S.quick_age(a) is None else f"{S.quick_age(a):.1f} с назад") for a in S.coins(p)))
     if p in S.CHASE:
         lines += S.chase_compare_lines()
     if p == "followc":
         from src import chain_follow
         lines += chain_follow.lines()
+    if p in ("lock", "safe"):
+        note = chainlink_feed.gap_note(S.coins(p))           # v3.3.13: цену дают биржи — нужен зазор побольше
+        if note:
+            lines.append(note)
     if p in ("lock", "safe", "follow", "followc"):
         from src import flip_guard
         lines.append(flip_guard.line())
     if p == "ethv":
         lines.append("Только ETH: на BTC, SOL, XRP, BNB, DOGE, HYPE то же правило на архиве около нуля или в минусе.")
     if p in S.CHASE:
-        lines.append("Только ETH и BTC — у них своя таблица «обычной» цены; другие монеты не проверял. 🏃 и 🏃-2 друг "
-                     "другу не мешают: у каждой своя ставка в окне; если обе 🔴 по одной монете — в окне с сильным "
+        lines.append("Только ETH и BTC — у них своя таблица «обычной» цены; другие монеты не проверял. 🏃, 🏃-2 и 🏃-3 друг "
+                     "другу не мешают: у каждой своя ставка в окне; если две 🔴 по одной монете — в окне с сильным "
                      "рывком купят обе.")
     w = S.why_lines(p)
     if w:
         lines += ["Окна без ставки (с запуска, главные причины):"] + w
-    lines += ["", "Тест — по живому стакану, с комиссией тейкера; реальные — только когда здесь 🔴 и бот в 🔴 LIVE."]
+    lines += ["", ("Тест — по живому стакану через " + f"{settings.ETHC3_TEST_DELAY_MS / 1000:g} с после сигнала"
+                   if p in S.QUICK else "Тест — по живому стакану")
+              + ", с комиссией тейкера; реальные — только когда здесь 🔴 и бот в 🔴 LIVE."]
     return "\n".join(lines)
 
 
@@ -458,9 +491,9 @@ def confirm_strat_live_text(p: str) -> str:
              f"Правило: {S.rule_text(p)}."]
     if p in S.CHASE:
         other = [q for q in S.CHASE if q != p and S.on(q) and S.live(q) and set(S.live_coins(q)) & set(real)]
-        if other:
-            lines.append(f"{S.META[other[0]]['short']} тоже в реале по "
-                         + ", ".join(a.upper() for a in S.live_coins(other[0]) if a in real)
+        for q in other:
+            lines.append(f"{S.META[q]['short']} тоже в реале по "
+                         + ", ".join(a.upper() for a in S.live_coins(q) if a in real)
                          + ": в окне с сильным рывком купят обе — ставка двойная.")
     if p == "lock":
         lines.append("Ордера подписываются заранее (за ~25 с до конца окна), в момент сигнала — только отправка FAK по "
@@ -549,7 +582,7 @@ def apply_input(p: str, kind: str, text: str) -> str:
         rs.set(f"{p}_pct", v)
         rs.set(f"{p}_mode", "pct")
         return f"✅ Ставка {S.META[p]['short']}: {S.stake_text(p)}."
-    if kind == "win" and p in ("ethv",) + S.CHASE:
+    if (kind == "win" and p in ("ethv",) + S.CHASE) or (kind == "wineth" and p in S.QUICK):
         secs = parse_secs(text)
         if len(secs) != 2:
             raise ValueError("нужно два числа секунд — например «30-6»")
@@ -557,9 +590,11 @@ def apply_input(p: str, kind: str, text: str) -> str:
         lim = (6, 60) if p == "ethv" else (30, 120)
         if not (lim[0] <= lo < hi <= lim[1]):
             raise ValueError(f"секунды от {lim[0]} до {lim[1]}")
-        rs.set(f"{p}_from", hi)
-        rs.set(f"{p}_to", lo)
-        return f"✅ Участок {S.META[p]['short']}: {hi}–{lo} с до конца."
+        k = f"{p}_eth" if kind == "wineth" else p
+        rs.set(f"{k}_from", hi)
+        rs.set(f"{k}_to", lo)
+        coin = "" if p not in S.QUICK else " по ETH" if kind == "wineth" else " по BTC"
+        return f"✅ Участок {S.META[p]['short']}{coin}: {hi}–{lo} с до конца."
     if p == "ethv" and kind == "edge":
         v = parse_number(text.replace("%", ""), 0, 50, allow_off=False)
         v = v / 100 if v >= 1 else v
@@ -906,6 +941,7 @@ def general_text(head: str = "") -> str:
         f"🛡 Переворот (реальные 🔒/🛡/👣/⛓): {_flip_text()}",
     ]
     from src import health
+    lines += chainlink_feed.price_lines()
     lines += health.lines(10)
     lim = int(settings.BOOK_MAX_LAG_MS or 0)
     lines.append((f"Входы ⚡ 🎯 🏃 🔒 🛡 — только если стакан отстаёт от биржи не больше {lim / 1000:g} с"

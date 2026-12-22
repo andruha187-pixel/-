@@ -3,7 +3,8 @@
 в базе (bot_settings) и переживают рестарт, если база на постоянном томе.
 
 Стратегии — по префиксу: safe (🛡 Сейф 5m), imp (⚡ Импульс 5m), lock (🔒 Замок 5m), follow (👣 След), followc (⛓ След по
-блокчейну), ethv (🎯 Недооценка ETH), ethc (🏃 Погоня: ETH и с v3.3.8 BTC), ethc2 (🏃 Погоня-2, порог ±0.04%, v3.3.10). ↩️ Откат (reb) и 🕓 Фаворит 4h (f4) убраны: их старые настройки
+блокчейну), ethv (🎯 Недооценка ETH), ethc (🏃 Погоня: ETH и с v3.3.8 BTC), ethc2 (🏃 Погоня-2, порог ±0.04%, v3.3.10), ethc3
+(🏃 Погоня-3 — по цене Binance прямо сейчас, v3.3.14). ↩️ Откат (reb) и 🕓 Фаворит 4h (f4) убраны: их старые настройки
 в базе просто не читаются. flip_* — 🛡 Переворот (хедж реальной покупки, исполнившейся намного дешевле сигнала).
 У каждой: вкл/выкл (_on),
 🔴 реально (_live, иначе только тест), монеты (_coins), ставка: $ (_stake) или % банка (_pct, режим _mode).
@@ -14,7 +15,7 @@ import builtins
 from config import settings
 from src import storage
 
-STRATS = ("safe", "imp", "lock", "follow", "followc", "ethv", "ethc", "ethc2")
+STRATS = ("safe", "imp", "lock", "follow", "followc", "ethv", "ethc", "ethc2", "ethc3")
 PRICE_LIMITS = (0.05, 0.99)
 STAKE_LIMITS = (1.0, 1000.0)
 PCT_LIMITS = (0.1, 100.0)
@@ -213,6 +214,16 @@ _DEFAULTS = {
     "ethc2_pmax": _price(settings.ETHC_MAX_PRICE), "ethc2_cross": _range(0.01, 0.4)(settings.ETHC2_CROSS_PCT),
     "ethc2_lag": _range(0.02, 0.5)(settings.ETHC_LAG), "ethc2_chase": bool(settings.ETHC_CHASE),
     "ethc2_live_coins": _chase_coins(settings.ETHC2_LIVE_COINS),
+    # 🏃 Погоня-3 (v3.3.14): по цене Binance прямо сейчас; участок у BTC (ethc3_*) и ETH (ethc3_eth_*) свой
+    **_strat_defaults("ethc3", settings.ETHC3_ON, settings.ETHC3_LIVE, settings.ETHC3_COINS, settings.ETHC3_STAKE_USDC,
+                      settings.ETHC3_STAKE_PCT, coins_fn=_chase_coins),
+    "ethc3_from": _sec(31, 120)(max(settings.ETHC3_FROM_SEC, settings.ETHC3_TO_SEC)),
+    "ethc3_to": _sec(30, 119)(min(settings.ETHC3_FROM_SEC, settings.ETHC3_TO_SEC)),
+    "ethc3_eth_from": _sec(31, 120)(max(settings.ETHC3_ETH_FROM_SEC, settings.ETHC3_ETH_TO_SEC)),
+    "ethc3_eth_to": _sec(30, 119)(min(settings.ETHC3_ETH_FROM_SEC, settings.ETHC3_ETH_TO_SEC)),
+    "ethc3_pmax": _price(settings.ETHC3_MAX_PRICE), "ethc3_cross": _range(0.01, 0.4)(settings.ETHC3_CROSS_PCT),
+    "ethc3_lag": _range(0.02, 0.5)(settings.ETHC3_LAG), "ethc3_chase": bool(settings.ETHC_CHASE),
+    "ethc3_live_coins": _chase_coins(settings.ETHC3_LIVE_COINS),
     "ethc_from": _sec(31, 120)(max(settings.ETHC_FROM_SEC, settings.ETHC_TO_SEC)),
     "ethc_to": _sec(30, 119)(min(settings.ETHC_FROM_SEC, settings.ETHC_TO_SEC)),
     "ethc_pmax": _price(settings.ETHC_MAX_PRICE),
@@ -244,16 +255,20 @@ _CASTERS = {
     "ethc_lag": _range(0.02, 0.5), "ethc_chase": _bool, "ethc_live_coins": _chase_coins,
     "ethc2_from": _sec(31, 120), "ethc2_to": _sec(30, 119), "ethc2_pmax": _price, "ethc2_cross": _range(0.01, 0.4),
     "ethc2_lag": _range(0.02, 0.5), "ethc2_chase": _bool, "ethc2_live_coins": _chase_coins,
+    "ethc3_from": _sec(31, 120), "ethc3_to": _sec(30, 119), "ethc3_eth_from": _sec(31, 120),
+    "ethc3_eth_to": _sec(30, 119), "ethc3_pmax": _price, "ethc3_cross": _range(0.01, 0.4),
+    "ethc3_lag": _range(0.02, 0.5), "ethc3_chase": _bool, "ethc3_live_coins": _chase_coins,
 }
 for _p in STRATS:
     _CASTERS.update({f"{_p}_on": _bool, f"{_p}_live": _bool, f"{_p}_stake": _stake, f"{_p}_mode": _mode,
-                     f"{_p}_pct": _pct, f"{_p}_coins": (_eth_only if _p == "ethv" else _chase_coins if _p in ("ethc", "ethc2")
+                     f"{_p}_pct": _pct, f"{_p}_coins": (_eth_only if _p == "ethv" else _chase_coins if _p.startswith("ethc")
                                                          else _coins_csv)})
 
 _state: dict = dict(_DEFAULTS)
 
 
-MIGRATIONS = ("migr_safe_price_1213", "migr_follow_auto_1215", "migr_ethc_btc_1217", "migr_ethc2_1218")
+MIGRATIONS = ("migr_safe_price_1213", "migr_follow_auto_1215", "migr_ethc_btc_1217", "migr_ethc2_1218",
+              "migr_ethc3_1222")
 OLD_FOLLOW_SIZES = (50.0, 75.0)          # размеры старого списка по умолчанию — он так не ставит (разбор 15.12)
 
 
@@ -318,6 +333,12 @@ def _migrate(stored: dict) -> None:
             else:
                 set("ethc2_on", False)
         storage.set_setting("migr_ethc2_1218", 1)
+    if "migr_ethc3_1222" not in stored:
+        # 🏃 Погоня-3 (v3.3.14): ставка — как сейчас у 🏃-2, чтобы итоги в $ можно было сравнивать. Реал выключен.
+        for k in ("stake", "mode", "pct"):
+            if f"ethc2_{k}" in stored:
+                _try_set(f"ethc3_{k}", get(f"ethc2_{k}"))
+        storage.set_setting("migr_ethc3_1222", 1)
 
 
 def _try_set(key: str, value) -> None:

@@ -19,6 +19,10 @@
    своя «одна ставка на окно» — с 🏃 друг другу не мешают (в одном окне могут войти обе). Заменила «второй порог» v3.3.9.
    v3.3.7 — быстрый вход, как у ⚡: проверка каждые ETHC_POLL_MS мс и по каждому изменению стакана (пересечение — против
    отрыва ~1 с назад), 🏃 Догон до «💲 Цена до», готовые ордера, журнал попыток (lock_attempts, strategy = ethc).
+   v3.3.14 — 🏃 Погоня-3 (ethc3, тест): то же правило, но цена — спот Binance прямо сейчас (src/fastfeed.py), а не с той
+   задержкой ~2 с, с которой приходил Chainlink. Свои настройки, участок входа у BTC и ETH свой, своя «одна ставка на
+   окно», своя история отрыва. Тест честный: покупка — по стакану через ETHC3_TEST_DELAY_MS после сигнала (столько идёт
+   реальный ордер), с теми же повторами, что у реального; цена ушла — «не успел» (_enter_sim).
 ↩️ Откат и 🕓 Фаворит 4h убраны 12.12 (META оставлены — старые ставки в истории и файлах подписаны).
 🔒 Замок 5m (lock) — как кошелёк hanbaoji888. Polymarket решает окно 5m по средней цене Chainlink за последние 60 с
    против средней за 60 с до старта. За lock_from–lock_to секунд до конца большая часть этой средней уже набрана: бот
@@ -53,7 +57,8 @@ import time
 from collections import Counter, defaultdict
 
 from config import settings
-from src import atr_feed, book_stream, chainlink_feed, market_discovery, presign, runtime_state, storage, windows
+from src import (atr_feed, book_stream, chainlink_feed, exch_feed, market_discovery, presign, runtime_state, storage,
+                 windows)
 
 log = logging.getLogger("strategies")
 
@@ -70,9 +75,11 @@ META = {
     "ethv": {"name": "🎯 Недооценка ETH 5m", "short": "🎯 Недооценка ETH", "tf": "5m"},
     "ethc": {"name": "🏃 Погоня 5m", "short": "🏃 Погоня", "tf": "5m"},      # v3.3.8: ETH и BTC
     "ethc2": {"name": "🏃 Погоня-2 5m", "short": "🏃 Погоня-2", "tf": "5m"},  # v3.3.10: то же, порог ±0.04%
+    "ethc3": {"name": "🏃 Погоня-3 5m (быстрая)", "short": "🏃 Погоня-3", "tf": "5m"},  # v3.3.14: цена Binance «сейчас»
 }
-ORDER = ("safe", "imp", "lock", "follow", "followc", "ethv", "ethc", "ethc2")
-CHASE = ("ethc", "ethc2")      # 🏃 Погоня и 🏃 Погоня-2 — одно правило, свои настройки, друг другу не мешают
+ORDER = ("safe", "imp", "lock", "follow", "followc", "ethv", "ethc", "ethc2", "ethc3")
+CHASE = ("ethc", "ethc2", "ethc3")   # 🏃 — одно правило, у каждой свои настройки, друг другу не мешают
+QUICK = ("ethc3",)                   # 🏃 по спотовой цене Binance прямо сейчас; тест — с задержкой реального ордера
 MIN_ORDER_SHARES = 5.0        # меньше 5 акций биржа ордер не берёт
 MIN_TRADE_USDC = 1.0          # тестовая покупка меньше — «мало объёма», пробуем дальше
 PRICE_SLIP = 0.01             # потолок — ask + 1¢, но не выше верхней границы цены стратегии
@@ -105,6 +112,8 @@ _zone_tokens: set = set()                      # 🔒/🛡 токены окон
 _zone_parts: dict = {"lock": set(), "safe": set()}
 _safe_warm = {"ts": 0.0}                       # 🛡 когда последний раз грели соединение с биржей
 _wake: dict = {"event": None}
+_quick_zone: set = set()                       # 🏃-3: монеты на участке входа — изменение их цены Binance будит быстрый цикл
+_quick_px: dict = {}                           # монета -> цена Binance, при которой быстрый цикл будили в прошлый раз
 _clock = time.time                             # часы 🔒 в реальной покупке (в тестах подменяются)
 
 
@@ -129,6 +138,8 @@ def reset() -> None:
         _fast_warm[k] = 0.0
     _ethc_prev.clear()
     _ethc_hist.clear()
+    _quick_zone.clear()
+    _quick_px.clear()
     presign.reset()
     _done.clear()
     _why_last.clear()
@@ -173,6 +184,20 @@ def price_range(p: str) -> tuple[float, float]:
     if p in ("followc", "followc15"):
         return float(_rs("followc_pmin")), float(_rs("followc_pmax"))
     return 0.01, 0.99                                           # убранные стратегии (старые ставки в истории)
+
+
+def chase_win(p: str, asset: str) -> tuple[float, float]:
+    """🏃: участок входа, секунд до конца (с, по). У 🏃-3 у ETH — свой: раньше 90 с на архиве пользы нет."""
+    k = f"{p}_eth" if p in QUICK and asset == "eth" else p
+    return float(_rs(f"{k}_from")), float(_rs(f"{k}_to"))
+
+
+def chase_win_text(p: str) -> str:
+    """«90–30 с», у 🏃-3 — «118–30 с (ETH 90–30 с)»."""
+    hi, lo = chase_win(p, "btc")
+    s = f"{hi:g}–{lo:g} с"
+    eth = chase_win(p, "eth")
+    return s if eth == (hi, lo) else s + f" (ETH {eth[0]:g}–{eth[1]:g} с)"
 
 
 def fee_rate(asset: str, tf: str) -> float:
@@ -240,7 +265,8 @@ def rule_text(p: str) -> str:
                 f"{_rs('ethv_pmin'):.2f}–{_rs('ethv_pmax'):.2f}, а по архиву при таком запасе Z и времени до конца "
                 f"выигрывает чаще, чем стоит, на ≥{_rs('ethv_edge'):.2f} → покупаем лидера; одна ставка на окно")
     if p in CHASE:
-        return (f"за {_rs(f'{p}_from')}–{_rs(f'{p}_to')} с до конца прогноз итоговой средней пересёк "
+        return (f"за {chase_win_text(p)} до конца прогноз итоговой средней"
+                + (" (по цене Binance прямо сейчас)" if p in QUICK else "") + " пересёк "
                 f"±{_rs(f'{p}_cross'):g}% от страйка, а цена этой стороны ≤{_rs(f'{p}_pmax'):.2f} и дешевле её "
                 f"обычной цены при таком отрыве на ≥{_rs(f'{p}_lag'):.2f} → покупаем её; одна ставка на окно")
     if p == "follow":
@@ -353,9 +379,23 @@ def mode_text() -> str:
 
 def _fresh_price(asset: str, now: float) -> float | None:
     price, age = chainlink_feed.latest(asset, now)
-    if price is None or age is None or age > settings.CHAINLINK_MAX_AGE_SEC:
+    if price is None or age is None or age > settings.CHAINLINK_MAX_AGE_SEC or chainlink_feed.distrust(asset):
         return None
     return float(price)
+
+
+def _on_official(asset: str, start: int, _strike: float) -> None:
+    _k_cache.pop((asset, int(start)), None)       # запомнили свою оценку — следующий расчёт возьмёт официальный страйк
+
+
+def _forget_strikes(asset: str) -> None:
+    """v3.3.13: историю цен монеты переписали (другой источник или новый масштаб бирж) — страйки посчитать заново."""
+    for k in [k for k in _k_cache if k[0] == asset]:
+        _k_cache.pop(k, None)
+
+
+chainlink_feed.add_rebuild_listener(_forget_strikes)
+exch_feed.add_official_listener(_on_official)
 
 
 def lag_why(token: str) -> str:
@@ -395,7 +435,7 @@ def eval_imp(w, now: float) -> tuple[bool, dict]:
         return False, dict(info, why="нет страйка (бот не застал начало окна)")
     price = _fresh_price(w.asset, now)
     if price is None:
-        return False, dict(info, why="нет свежей цены Chainlink")
+        return False, dict(info, why=chainlink_feed.distrust(w.asset) or "нет свежей цены")
     if price == w.strike:
         return False, dict(info, why="цена на страйке")
     side = "UP" if price > w.strike else "DOWN"
@@ -439,7 +479,7 @@ def eval_ethv(w, now: float) -> tuple[bool, dict]:
                 dist_pct=st["gap_pct"])
     sig = safe_sigma(w.asset, now, st["price_now"])
     if sig is None:
-        return False, dict(info, why="нет цен Chainlink за последнюю минуту")
+        return False, dict(info, why="нет цен за последнюю минуту")
     z = abs(st["proj"] - st["k"]) / safe_stdf(sig, info["t_left"])
     fair = eth_tables.value_fair(info["t_left"], z)
     info.update(z=z, fair=fair)
@@ -460,7 +500,8 @@ def eval_ethv(w, now: float) -> tuple[bool, dict]:
 
 
 _ethc_prev: dict = {}          # 🏃 (монета, старт окна) → отрыв прогноза от страйка на прошлой проверке, %
-_ethc_hist: dict = {}          # 🏃 (монета, старт окна) → [(время, отрыв %)] за последние секунды (v3.3.7)
+_ethc_hist: dict = {}          # 🏃 (монета, старт окна) → [(время, отрыв %)] за последние секунды (v3.3.7); у 🏃-3 —
+                               # отдельно («монета·сейчас»): её отрыв — по другой цене
 
 ETHC_REF_SEC = 0.9             # пересечение — против отрыва не новее 0.9 с: как при проверке раз в секунду (так её и
                                # проверяли на архиве), только замечаем сразу, а не до 1 с спустя
@@ -485,10 +526,41 @@ def _ethc_ref(key: tuple, now: float, dev: float) -> float | None:
     return ref
 
 
+QUICK_REF_MAX_SEC = 2.5        # 🏃-3: прошлая точка отрыва старше — был перерыв в цене, когда пересекли — не знаем
+
+
+def quick_state(asset: str, start: int, end: int, now: float) -> tuple[dict | None, str]:
+    """🏃-3: страйк и прогноз итоговой средней по спотовой цене Binance прямо сейчас (exch_feed.fast_projection)."""
+    from src import fastfeed
+    why = chainlink_feed.distrust(asset)
+    if why:
+        return None, why
+    k = lock_k(asset, start)
+    if k is None:
+        return None, "нет цен за минуту до старта окна"
+    mid = fastfeed.spot(asset, int(settings.ETHC3_PRICE_MAX_AGE_MS))
+    if mid is None:
+        return None, "нет свежей цены Binance"
+    pr = exch_feed.fast_projection(asset, end, now, mid)
+    if pr is None:
+        return None, "цена Binance ещё не сверена или дыра в последней минуте"
+    return dict(k=k, proj=pr[0], price_now=pr[2]), ""
+
+
+def quick_age(asset: str) -> float | None:
+    """Сколько секунд назад пришла цена спота Binance (экран 🏃-3)."""
+    from src import fastfeed
+    return fastfeed.spot_age(asset)
+
+
+def _chase_state(p: str, w, now: float) -> tuple[dict | None, str]:
+    return quick_state(w.asset, w.start, w.end, now) if p in QUICK else lock_state(w.asset, w.start, w.end, now)
+
+
 def _ethc_check(w, now: float, side: str, dev: float, info: dict, p: str = "ethc") -> tuple[bool, dict]:
     """🏃: цена стороны side ≤ {p}_pmax и дешевле её «обычной» цены при отрыве dev на ≥ {p}_lag."""
     from src import eth_tables
-    usual_up = eth_tables.chase_usual_up(info["t_left"], dev, w.asset)
+    usual_up = eth_tables.chase_usual_up(info["t_left"], dev, w.asset, fast=p in QUICK)
     if usual_up is None:
         return False, dict(info, why="нет «обычной» цены для такого отрыва")
     token = w.up if side == "UP" else w.down
@@ -497,6 +569,8 @@ def _ethc_check(w, now: float, side: str, dev: float, info: dict, p: str = "ethc
     info.update(side=side, token=token, ask=ask, usual=usual)
     if ask is None:
         return False, dict(info, why=why)
+    if p in QUICK and book_stream.behind_ms(token) > settings.ETHC3_MAX_LAG_MS:
+        return False, dict(info, why=f"лента биржи отстаёт больше {settings.ETHC3_MAX_LAG_MS / 1000:g} с")
     pmax = float(_rs(f"{p}_pmax"))
     if ask > pmax + 1e-9:
         return False, dict(info, why=f"цена выше {pmax:.2f}")
@@ -509,16 +583,21 @@ def _ethc_check(w, now: float, side: str, dev: float, info: dict, p: str = "ethc
 
 
 def eval_ethc(w, now: float, track_only: bool = False, p: str = "ethc") -> tuple[bool, dict]:
-    """🏃 Погоня (p = ethc) и 🏃 Погоня-2 (p = ethc2): в момент, когда прогноз итоговой средней пересёк ±{p}_cross % от
-    страйка (против отрыва ~1 с назад), рынок ещё не догнал — цена этой стороны ниже обычной на ≥ {p}_lag. track_only —
-    только запомнить отрыв (до участка). История отрыва общая: две 🏃 в одном тике пишут одну точку."""
-    info = {"t_left": w.end - now}
-    st, why = lock_state(w.asset, w.start, w.end, now)
+    """🏃 Погоня (p = ethc), 🏃 Погоня-2 (ethc2) и 🏃 Погоня-3 (ethc3): в момент, когда прогноз итоговой средней пересёк
+    ±{p}_cross % от страйка (против отрыва ~1 с назад), рынок ещё не догнал — цена этой стороны ниже обычной на ≥ {p}_lag.
+    track_only — только запомнить отрыв (до участка). История отрыва у 🏃 и 🏃-2 общая: в одном тике пишут одну точку; у
+    🏃-3 — своя: её отрыв считается по цене Binance прямо сейчас."""
+    info = {"t_left": w.end - now, "t_min": chase_win(p, w.asset)[1]}
+    st, why = _chase_state(p, w, now)
     if st is None:
         return False, dict(info, why=why)
     dev = (st["proj"] - st["k"]) / st["k"] * 100
     info.update(price_now=st["price_now"], strike=round(st["k"], 8), dist_pct=dev)
-    key = (w.asset, w.start)
+    key = (f"{w.asset}·сейчас" if p in QUICK else w.asset, w.start)
+    if p in QUICK:
+        h = _ethc_hist.get(key)
+        if h and now - h[-1][0] > QUICK_REF_MAX_SEC:
+            h.clear()
     prev = _ethc_ref(key, now, dev)
     _ethc_prev[key] = dev
     if len(_ethc_prev) > 200:
@@ -554,8 +633,8 @@ def chase_compare_lines(since_ts: int = 0) -> list[str]:
 def eval_ethc_hold(w, now: float, side: str, p: str = "ethc") -> tuple[bool, dict]:
     """🏃 повтор реального ордера: пересечение уже было — условие держится, если отрыв всё ещё за порогом в ту же
     сторону и цена всё ещё ниже обычной."""
-    info = {"t_left": w.end - now}
-    st, why = lock_state(w.asset, w.start, w.end, now)
+    info = {"t_left": w.end - now, "t_min": chase_win(p, w.asset)[1]}
+    st, why = _chase_state(p, w, now)
     if st is None:
         return False, dict(info, why=why)
     dev = (st["proj"] - st["k"]) / st["k"] * 100
@@ -616,6 +695,8 @@ async def drain() -> None:
 
 
 def _enter(p: str, asset: str, tf: str, start: int, end: int, slug: str, info: dict, now: float) -> int:
+    if p in QUICK:
+        return _enter_quick(p, asset, tf, start, end, slug, info, now)
     ask = info["ask"]
     cap = _cap(p, ask)
     usdc = order_usdc(p, cap)
@@ -656,7 +737,180 @@ def _enter(p: str, asset: str, tf: str, start: int, end: int, slug: str, info: d
     return 1 if tid else 0
 
 
-FAST = ("imp", "ethc", "ethc2")  # стратегии с быстрым входом: быстрый цикл, 🏃 Догон, готовые ордера, журнал попыток
+FAST = ("imp",) + CHASE          # стратегии с быстрым входом: быстрый цикл, 🏃 Догон, готовые ордера, журнал попыток
+
+
+# ---------------------------------- 🏃 Погоня-3: честный тест (v3.3.14) ----
+
+QUICK_PATH_AT = (0.1, 0.2, 0.3, 0.5, 1.0)     # через сколько секунд после сигнала записать ask — видно, как быстро уходит цена
+
+
+def _enter_quick(p: str, asset: str, tf: str, start: int, end: int, slug: str, info: dict, now: float) -> int:
+    """Сигнал 🏃-3: реальный ордер (если стратегия 🔴) уходит сразу — без записи в базу перед ним, а тест покупает по
+    стакану, какой будет через ETHC3_TEST_DELAY_MS, — столько реальный ордер идёт до биржи. Рынок догоняет Binance за доли
+    секунды, и тест «по цене сигнала» обещал бы покупки, которых на деле нет."""
+    ask, token = info["ask"], info["token"]
+    _done[(p, asset, start)] = True
+    base = dict(ts=int(now), strategy=p, asset=asset, tf=tf, start_ts=start, end_ts=end, slug=slug, side=info["side"],
+                token_id=token, t_left=round(info["t_left"], 1), price_now=info.get("price_now"), strike=info.get("strike"),
+                dist_pct=round(info["dist_pct"], 4) if info.get("dist_pct") is not None else None, ask=ask)
+    cap = round(live_cap(p), 2) if chase_on(p) else min(_cap(p, ask), live_cap(p))
+    usdc = order_usdc(p, cap)
+    if on(p) and live(p) and live_coin_ok(p, asset):
+        ready = _live_ok.get((p, asset, start))              # узнали заранее, на подходе к участку (_fast_prep)
+        if ready is None:
+            ready = live_blocked(now) is None and not storage.trade_exists(p, asset, start, dry_run=False)
+        if ready and not _rs("dry_run"):
+            _spawn(_enter_live(p, asset, tf, start, end, info, base, cap, usdc, now))
+        else:
+            _live_note[p].update(why=live_blocked(now) or "в этом окне реальная ставка уже была", ts=now)
+    ctx = {"t0": time.monotonic(), "att": None, "book": _book_now(token)}
+    try:
+        asyncio.get_running_loop()
+    except RuntimeError:                # вне цикла событий (разбор, синхронные тесты) — без ожидания и повторов
+        price, spent = dry_fill(token, cap, usdc)
+        _sim_log(base, info, asset, tf, price, spent, 1, "")
+        return 1
+    _spawn(_quick_path(ctx, token))
+    _spawn(_enter_sim(p, asset, tf, start, info, base, cap, usdc, now, ctx))
+    return 1
+
+
+def _sim_log(base: dict, info: dict, asset: str, tf: str, price, spent: float, tries: int, last: str) -> int | None:
+    """Строка теста 🏃-3: купил бы (DRY) или не успел (SKIP_NOFILL, в счёт ставок не идёт)."""
+    note = info.get("note") or ""
+    ok = price is not None and spent >= MIN_TRADE_USDC
+    tail = (f"купил бы через {settings.ETHC3_TEST_DELAY_MS} мс" + (f", {'со' if tries == 2 else 'с'} {tries}-го ордера" if tries > 1 else "")) if ok else (
+        f"не успел бы: {last or 'цена ушла'}")
+    note = (note + "; " if note else "") + tail
+    if not ok:
+        return storage.trade_log(**base, price=None, size_usdc=0.0, shares=0.0, fee_usdc=0.0, dry_run=1,
+                                 status="SKIP_NOFILL", note=note[:300])
+    return storage.trade_log(**base, price=price, size_usdc=round(spent, 2), shares=round(spent / price, 4),
+                             fee_usdc=fee_for(asset, tf, spent, price), dry_run=1, status="DRY", note=note[:300])
+
+
+async def _enter_sim(p: str, asset: str, tf: str, start: int, info: dict, base: dict, cap: float, usdc: float, now: float,
+                     ctx: dict) -> None:
+    """Тест 🏃-3 ведёт себя как _enter_live: «ордер» доходит через ETHC3_TEST_DELAY_MS и берёт из стакана всё не дороже
+    потолка; не хватило — снова через LIVE_RETRY_SEC, пока условие держится и участок не кончился."""
+    t0 = ctx["t0"]
+    token, side = info["token"], info["side"]
+    delay = max(0.0, float(settings.ETHC3_TEST_DELAY_MS) / 1000.0)
+    spent = shares = 0.0
+    tries, last, first = 0, "", None
+    cur_cap, cur_ask = cap, info["ask"]
+    for i in range(LIVE_MAX_TRIES):
+        t_now = now + (time.monotonic() - t0)
+        if i:
+            ok, again = _reeval(p, asset, start, t_now, side)
+            if again.get("t_left") is None or not _phase_open(p, again):
+                last = last or again.get("why") or "участок входа кончился"
+                break
+            if not ok or again.get("side") != side:
+                last = last or again.get("why") or "сторона сменилась"
+                await asyncio.sleep(LIVE_RETRY_SEC)
+                continue
+            cur_ask = again["ask"]
+            cur_cap = round(live_cap(p), 2) if chase_on(p) else min(_cap(p, cur_ask), live_cap(p))
+        left = round(usdc - spent, 2)
+        if left < max(1.0, round(MIN_ORDER_SHARES * cur_cap + 0.01, 2)):
+            break
+        tries += 1
+        await asyncio.sleep(delay if i else max(0.0, delay - (time.monotonic() - t0)))
+        behind = book_stream.behind_ms(token)
+        if behind > 50:                          # наш стакан отстаёт — то, что видел бы ордер, придёт к нам позже
+            await asyncio.sleep(min(1.0, behind / 1000))
+        why = lag_why(token)
+        price, got = (None, 0.0) if why else dry_fill(token, cur_cap, left)
+        if i == 0:                                           # журнал: сигнал и что дал бы первый ордер
+            ctx["att"] = _att_log(ts=now, try_no=0, mode="dry", path="sim", strategy=p, asset=asset, start_ts=start,
+                                  side=side, t_left=round(info["t_left"], 3), ask=info["ask"], cap=cur_cap, usdc=usdc,
+                                  price_now=info.get("price_now"), latency_ms=round(delay * 1000, 1), filled_usdc=got,
+                                  filled_shares=round(got / price, 4) if price else 0.0, fill_price=price,
+                                  status="DRY" if price else "NOFILL", error=why or None, **ctx["book"])
+        if price is None:
+            ask_now = book_stream.best_ask(token)
+            last = last or why or (f"через {settings.ETHC3_TEST_DELAY_MS} мс цена уже "
+                                   + (f"{ask_now:.2f}" if ask_now is not None else "—") + f" (потолок {cur_cap:.2f})")
+        else:
+            if first is None:
+                first = (t_now, cur_ask)
+            spent += got
+            shares += got / price
+            if usdc - spent < max(1.0, round(MIN_ORDER_SHARES * cur_cap + 0.01, 2)):
+                break
+        await asyncio.sleep(LIVE_RETRY_SEC)
+    if first is not None:
+        base = dict(base, ts=int(first[0]), t_left=round(info["t_left"] - (first[0] - now), 1), ask=first[1])
+    _sim_log(base, info, asset, tf, round(spent / shares, 4) if shares > 0 else None, spent, tries, last)
+
+
+async def _quick_path(ctx: dict, token: str) -> None:
+    """Ask стороны через 0.1 … 1 с после сигнала — в журнал: за сколько рынок догоняет Binance и какая скорость нужна."""
+    out = {}
+    for d in QUICK_PATH_AT:
+        await asyncio.sleep(max(0.0, d - (time.monotonic() - ctx["t0"])))
+        ask = book_stream.best_ask(token)
+        out[d] = float(ask) if ask is not None else None
+    if ctx["att"] is None:
+        return
+    try:
+        storage.lock_attempt_update(ctx["att"], ask_after_05=out[0.5], ask_after_1=out[1.0], ask_path=" ".join(
+            f"{d:g}:{'-' if v is None else format(v, '.3g')}" for d, v in out.items()))
+    except Exception as exc:  # noqa: BLE001
+        log.debug("журнал 🏃-3: %s", exc)
+
+
+def parse_path(txt) -> dict:
+    """«0.1:0.55 0.2:0.6 0.3:-» → {0.1: 0.55, 0.2: 0.6, 0.3: None}."""
+    out = {}
+    for part in str(txt or "").split():
+        a, _, b = part.partition(":")
+        try:
+            out[float(a)] = None if b == "-" else float(b)
+        except ValueError:
+            continue
+    return out
+
+
+def quick_lines(since_ts: float = 0, until_ts: float | None = None, p: str = "ethc3") -> list[str]:
+    """Экран 🏃-3: сколько сигналов, у скольких цена ещё была бы доступна через 0.1–1 с, сколько «не успел» и что с ними."""
+    rows = storage.lock_attempts(since_ts, "dry", until_ts, strategy=p)
+    if not rows:
+        return []
+    out = []
+    paths = [(parse_path(r.get("ask_path")), r["cap"] or 0.99) for r in rows if r.get("ask_path")]
+    if paths:
+        def share(d):
+            return sum(1 for pt, cap in paths if pt.get(d) is not None and pt[d] <= cap + 1e-9)
+        out.append(f"Сигналов: {len(rows)}; цена ещё ≤ потолка через " + ", ".join(
+            f"{d:g} с — {share(d)}" for d in QUICK_PATH_AT) + f" (из {len(paths)})")
+    else:
+        out.append(f"Сигналов: {len(rows)}")
+    sk = [t for t in storage.trades_since(int(since_ts), p) if t["dry_run"] and str(t["status"] or "").startswith("SKIP")
+          and (until_ts is None or t["ts"] < until_ts)]
+    if sk:
+        done = [t for t in sk if t["outcome"]]
+        out.append(f"Не успел бы купить: {len(sk)}" + (
+            f" (выиграли бы {sum(1 for t in done if t['outcome'] == t['side'])} из {len(done)})" if done else ""))
+    return out
+
+
+def quick_split_lines(since_ts: int = 0, p: str = "ethc3") -> list[str]:
+    """🏃-3: тест BTC отдельно до и после 90 с до конца — видно, стоит ли входить так рано."""
+    out = []
+    for a in coins(p):
+        hi, _lo = chase_win(p, a)
+        if hi <= 90:
+            continue
+        rows = [t for t in storage.trades_since(int(since_ts), p) if t["dry_run"] and t["asset"] == a]
+        far = [t for t in rows if (t["t_left"] or 0) > 90]
+        near = [t for t in rows if (t["t_left"] or 0) <= 90]
+        if any(_is_buy(t) for t in rows):
+            out.append(stats_line(f"{a.upper()} раньше 90 с до конца", _stats(far)))
+            out.append(stats_line(f"{a.upper()} за 90 с и позже", _stats(near)))
+    return out
 
 
 def live_coins(p: str) -> list[str]:
@@ -779,6 +1033,8 @@ def _reeval(p: str, asset: str, start: int, now: float, side: str | None = None)
 
 def _phase_open(p: str, info: dict) -> bool:
     t = info.get("t_left", 0)
+    if p in CHASE and "t_min" in info:            # 🏃: участок у монет может быть свой
+        return info["t_min"] - 1e-9 <= t
     if p in ("imp", "ethv") + CHASE:
         return float(_rs(f"{p}_to")) - 1e-9 <= t
     return False
@@ -1036,8 +1292,8 @@ def tick(now: float | None = None) -> int:
     for cp in CHASE:
         if not on(cp):
             continue
-        hi, lo = float(_rs(f"{cp}_from")), float(_rs(f"{cp}_to"))
         for asset in coins(cp):
+            hi, lo = chase_win(cp, asset)
             w = windows.current(asset, now)
             if w is None:
                 continue
@@ -1071,11 +1327,14 @@ def _follow_tfs() -> set:
 
 
 def lock_k(asset: str, start: int) -> float | None:
-    """Страйк окна по формуле Polymarket — средняя Chainlink за 60 с до старта. Посчитанный запоминаем."""
+    """Страйк окна по формуле Polymarket — средняя Chainlink за 60 с до старта (chainlink_feed.boundary_avg), а есть
+    официальный (Gamma) — он сам. Посчитанный запоминаем."""
     key = (asset, int(start))
     v = _k_cache.get(key)
     if v is None:
-        v = chainlink_feed.twap(asset, start - chainlink_feed.TWAP_SEC, start)
+        v = exch_feed.trusted_strike(asset, start)
+        if v is None:
+            v = chainlink_feed.boundary_avg(asset, start)
         if v is not None:
             if len(_k_cache) > 5000:
                 _k_cache.clear()
@@ -1087,24 +1346,21 @@ def lock_state(asset: str, start: int, end: int, now: float) -> tuple[dict | Non
     """Прогноз исхода по формуле Polymarket на момент now: страйк k, прогноз итоговой средней proj (набранная часть
     средней последних 60 с + текущая цена на остаток), лидер, зазор |proj−k| в %, запас до переворота flip_pct (на
     сколько % должна в среднем сместиться цена на остатке, чтобы лидер сменился). (None, причина) — считать не по чему."""
+    why = chainlink_feed.distrust(asset)             # v3.3.13: цена бирж не сошлась с официальным страйком
+    if why:
+        return None, why
     k = lock_k(asset, start)
     if k is None:
-        return None, "нет цен Chainlink за минуту до старта окна"
+        return None, "нет цен за минуту до старта окна"
     price, age = chainlink_feed.latest(asset, now)
     if price is None or age is None or age > settings.LOCK_CL_MAX_AGE_SEC:
-        return None, "нет свежей цены Chainlink"
+        return None, "нет свежей цены"
     price = float(price)
-    span = chainlink_feed.TWAP_SEC
     t_left = end - now
-    part = None
-    if t_left >= span:
-        frac, proj = 0.0, price
-    else:
-        part = chainlink_feed.twap(asset, end - span, now)
-        if part is None:
-            return None, "дыра в ценах Chainlink за последнюю минуту"
-        frac = (span - t_left) / span
-        proj = frac * part + (1 - frac) * price
+    pr = chainlink_feed.projection(asset, end, now, price)
+    if pr is None:
+        return None, "дыра в ценах за последнюю минуту"
+    proj, frac, part = pr
     if proj == k:
         return None, "прогноз ровно на страйке"
     side = "UP" if proj > k else "DOWN"
@@ -1118,6 +1374,12 @@ def lock_state(asset: str, start: int, end: int, now: float) -> tuple[dict | Non
                 gap_pct=abs(proj - k) / k * 100, flip_pct=flip, t_left=t_left), ""
 
 
+def exch_gap_why(asset: str, st: dict) -> str:
+    """v3.3.13, 🔒/🛡 без Chainlink: у самого страйка ошибка цены бирж может поменять сторону — ближе min_gap не входим."""
+    mg = chainlink_feed.min_gap(asset)
+    return f"цена бирж вместо Chainlink: нужен зазор ≥{mg:g}%" if st["gap_pct"] < mg - 1e-12 else ""
+
+
 def eval_lock(w, now: float) -> tuple[bool, dict]:
     """🔒 Замок: (входим?, подробности). w — текущее окно 5m."""
     info = {"t_left": w.end - now}
@@ -1129,6 +1391,9 @@ def eval_lock(w, now: float) -> tuple[bool, dict]:
     gap = float(_rs("lock_gap"))
     if st["gap_pct"] < gap - 1e-12:
         return False, dict(info, why=f"зазор меньше {gap:g}%")
+    why = exch_gap_why(w.asset, st)
+    if why:
+        return False, dict(info, why=why)
     ask = book_stream.best_ask(token)
     if ask is None:
         return False, dict(info, why="у лидера нет продавцов (ask пуст)")
@@ -1486,7 +1751,7 @@ def _on_book(token: str, _recv_ms=None, _server_ms=None) -> None:
         ev.set()
 
 
-_fast_warm = {"imp": 0.0, "ethc": 0.0, "ethc2": 0.0}
+_fast_warm = {p: 0.0 for p in FAST}
 
 
 def _fast_prep(p: str, w, t_left: float, hi: float, now: float) -> None:
@@ -1557,9 +1822,10 @@ def imp_tick(now: float | None = None) -> float:
 
 
 def ethc_tick(now: float | None = None) -> float:
-    """🏃 и 🏃-2 в быстром цикле (v3.3.7, v3.3.10): на участке входа — каждые ETHC_POLL_MS мс и по каждому изменению
-    стакана (было — раз в секунду, а цена после сигнала убегает за 2–4 с). Каждая — со своими настройками и своей
-    «одной ставкой на окно»; отрыв считается по общей истории (_ethc_ref — точка на тик одна)."""
+    """🏃, 🏃-2 и 🏃-3 в быстром цикле (v3.3.7, v3.3.10, v3.3.14): на участке входа — каждые ETHC_POLL_MS мс и по каждому
+    изменению стакана (было — раз в секунду, а цена после сигнала убегает за 2–4 с), у 🏃-3 ещё и по изменению цены
+    Binance. Каждая — со своими настройками и своей «одной ставкой на окно»; отрыв у 🏃 и 🏃-2 считается по общей истории
+    (_ethc_ref — точка на тик одна), у 🏃-3 — по своей."""
     now = time.time() if now is None else now
     return min(_chase_tick(p, now) for p in CHASE)
 
@@ -1567,16 +1833,20 @@ def ethc_tick(now: float | None = None) -> float:
 def _chase_tick(p: str, now: float) -> float:
     """За 5 с до участка — только запоминать отрыв (как в tick()), ещё раньше — подготовка реала. Пересечение — против
     отрыва ~1 с назад. Медленный tick() тоже проверяет — второй вход в то же окно невозможен (_done)."""
+    quick = p in QUICK
     if not on(p):
         _set_zone(p, set())
+        if quick:
+            _quick_zone.clear()
         return 1.0
-    hi, lo = float(_rs(f"{p}_from")), float(_rs(f"{p}_to"))
     cfg = _fast_cfg(p)
     poll = max(0.02, cfg["poll_ms"] / 1000.0)
     lead = max(cfg["lead"], settings.LOCK_WARM_SEC, 5)
     nxt = 1.0
     zone: set = set()
+    px_zone: set = set()
     for asset in coins(p):
+        hi, lo = chase_win(p, asset)
         w = windows.current(asset, now)
         if w is None:
             continue
@@ -1591,6 +1861,7 @@ def _chase_tick(p: str, now: float) -> float:
         if t_left > hi + 1e-9:
             if t_left <= hi + 5 + 1e-9:
                 eval_ethc(w, now, track_only=True, p=p)              # чуть до участка — только запомнить отрыв
+                px_zone.add(asset)
                 nxt = min(nxt, poll)
             else:
                 nxt = min(nxt, max(poll, t_left - hi - 5))
@@ -1601,13 +1872,36 @@ def _chase_tick(p: str, now: float) -> float:
         else:
             _why_last[key] = info["why"]
             zone.update((w.up, w.down))
+            px_zone.add(asset)
         nxt = min(nxt, poll)
     _set_zone(p, zone)
+    if quick:
+        _quick_zone.clear()
+        _quick_zone.update(px_zone)
     return nxt
 
 
+QUICK_WAKE_PCT = 0.002         # 🏃-3: цена Binance сдвинулась на столько % — проверить сразу (порог входа — 0.04%)
+
+
+def _on_quick_price(src: str, mid: float) -> None:
+    """Слушатель цен Binance (src/fastfeed.py): монета на участке входа 🏃-3 и цена сдвинулась — не ждать опроса."""
+    from src import fastfeed
+    for asset in _quick_zone:
+        if fastfeed.SPOT.get(asset) != src:
+            continue
+        ref = _quick_px.get(asset)
+        if ref is None or abs(mid / ref - 1) * 100 >= QUICK_WAKE_PCT:
+            _quick_px[asset] = mid
+            ev = _wake["event"]
+            if ev is not None:
+                ev.set()
+
+
 def ethc_lines(since_ts: float = 0, until_ts: float | None = None, p: str = "ethc") -> list[str]:
-    """Сводка сигналов и реальных ордеров 🏃 / 🏃-2 (v3.3.7) — как у ⚡."""
+    """Сводка сигналов и реальных ордеров 🏃 / 🏃-2 (v3.3.7) — как у ⚡; у 🏃-3 сигналы — по-своему (quick_lines)."""
+    if p in QUICK:
+        return quick_lines(since_ts, until_ts, p) + _attempt_lines(p, since_ts, until_ts, dry=False)
     return _attempt_lines(p, since_ts, until_ts)
 
 
@@ -1623,9 +1917,11 @@ FAST_MIN_GAP_SEC = 0.02
 async def _lock_loop() -> None:
     """Быстрый цикл 🔒 Замка, 🛡 Сейфа, ⚡ Импульса и 🏃 Погони ETH: на участке входа — по каждому изменению стакана и
     не реже LOCK_POLL_MS / IMP_POLL_MS / ETHC_POLL_MS мс."""
+    from src import fastfeed
     ev = asyncio.Event()
     _wake["event"] = ev
     book_stream.add_listener(_on_book)
+    fastfeed.add_listener(_on_quick_price)
     last_trim = 0.0
     last_run = 0.0
     while True:
@@ -1663,9 +1959,9 @@ def lock_lines(since_ts: float = 0, until_ts: float | None = None) -> list[str]:
     return _attempt_lines("lock", since_ts, until_ts)
 
 
-def _attempt_lines(p: str, since_ts: float = 0, until_ts: float | None = None) -> list[str]:
+def _attempt_lines(p: str, since_ts: float = 0, until_ts: float | None = None, dry: bool = True) -> list[str]:
     out = []
-    dry = storage.lock_attempts(since_ts, "dry", until_ts, strategy=p)
+    dry = storage.lock_attempts(since_ts, "dry", until_ts, strategy=p) if dry else []
     if dry:
         cap_of = {r["id"]: r["cap"] for r in dry}
         def held(field):
@@ -1817,11 +2113,14 @@ def eval_safe(w, now: float) -> tuple[bool, dict]:
     info.update(st, token=token, strike=st["k"], dist_pct=st["gap_pct"], zreq=zreq)
     sig = safe_sigma(w.asset, now, st["price_now"])
     if sig is None:
-        return False, dict(info, why="нет цен Chainlink за последнюю минуту")
+        return False, dict(info, why="нет цен за последнюю минуту")
     z = abs(st["proj"] - st["k"]) / safe_stdf(sig, info["t_left"])
     info.update(sig=sig, z=z)
     if z < zreq - 1e-9:
         return False, dict(info, why="запас Z ниже порога")
+    why = exch_gap_why(w.asset, st)
+    if why:
+        return False, dict(info, why=why)
     ask = book_stream.best_ask(token)
     if ask is None:
         return False, dict(info, why="у лидера нет продавцов (ask пуст)")

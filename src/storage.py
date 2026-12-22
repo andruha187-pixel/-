@@ -250,7 +250,8 @@ CREATE INDEX IF NOT EXISTS idx_health_ts ON health(ts);
 # биржей, битые пары по проверке стратегий, просьбы о свежем снапшоте, самое долгое ожидание его (мс), типы сообщений
 HEALTH_LATER_COLUMNS = (("pc_lag_max", "REAL"), ("gaps", "INTEGER"), ("old_deltas", "INTEGER"),
                         ("stale_snaps", "INTEGER"), ("best_bad", "INTEGER"), ("pair_bad", "INTEGER"),
-                        ("resyncs", "INTEGER"), ("await_max", "REAL"), ("types", "TEXT"))
+                        ("resyncs", "INTEGER"), ("await_max", "REAL"), ("types", "TEXT"),
+                        ("price", "TEXT"))           # v3.3.13: кто даёт цену по монетам и её точность (в первой строке минуты)
 HEALTH_COLUMNS = ["ts", "lane", "up", "tokens", "msgs", "lag_p50", "lag_p90", "lag_max", "base_ms", "connects",
                   "lag_reconnects", "cpu_pct", "loop_p50", "loop_p90", "loop_max", "load1", "throttled_pct", "cpu_limit",
                   *[c for c, _ in HEALTH_LATER_COLUMNS]]
@@ -267,7 +268,9 @@ LOCK_LATER_COLUMNS = (("strategy", "TEXT"), ("z", "REAL"), ("z_fast", "REAL"),  
                       # отстаёт от отметок биржи; после отказа — наш стакан, стакан биржи по REST (и через сколько мс
                       # пришёл), сделки других по токену от −0.5 с до ответа REST
                       ("asks3", "TEXT"), ("feed_lag_ms", "REAL"), ("ws_asks3_after", "TEXT"), ("rest_asks3", "TEXT"),
-                      ("rest_ms", "REAL"), ("trades_near", "TEXT"))
+                      ("rest_ms", "REAL"), ("trades_near", "TEXT"),
+                      # v3.3.14 — 🏃 Погоня-3: ask через 0.1/0.2/0.3/0.5/1 с после сигнала, «0.1:0.55 0.2:0.6 …»
+                      ("ask_path", "TEXT"))
 _MIGRATIONS = {"windows": (("k_twap", "REAL"), ("end_twap", "REAL")),
                "trades": tuple((c, "REAL") for c in TRADE_GUARD_COLUMNS + TRADE_LATER_COLUMNS),
                "lock_attempts": LOCK_LATER_COLUMNS,

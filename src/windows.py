@@ -22,7 +22,7 @@ from datetime import datetime
 from zoneinfo import ZoneInfo
 
 from config import settings
-from src import atr_feed, book_stream, chainlink_feed, market_discovery, storage
+from src import atr_feed, book_stream, chainlink_feed, exch_feed, market_discovery, storage
 
 log = logging.getLogger("windows")
 
@@ -294,6 +294,57 @@ def _strike(w: Win, now: float) -> None:
         storage.w4_upsert(w.asset, w.start, strike=_num(s))
 
 
+def on_price_rebuild(asset: str) -> None:
+    """v3.3.13: историю цен монеты переписали (Chainlink ↔ биржи или новый масштаб бирж) — страйк текущих окон берём из
+    новой, а уже записанный путь переводим в тот же масштаб: отрыв от страйка всегда в одних единицах."""
+    for d in (_cur, _cur4):
+        w = d.get(asset)
+        if w is None or w.strike is None or exch_feed.keeps_strike(asset, w.start):
+            continue
+        s = chainlink_feed.price_after(asset, w.start)
+        if s is None:
+            s = chainlink_feed.price_at(asset, w.start)
+        if s is None:                   # начала окна в новой истории нет
+            if w.tf == LABEL and not exch_feed.anchored(asset):
+                w.strike = None         # и прежний страйк не в единицах Chainlink — ⚡ в это окно не войдёт
+            continue
+        s, k = float(s), float(s) / float(w.strike)
+        if k == 1.0:
+            continue
+        w.strike = s
+        for row in w.path:
+            if len(row) > 3 and row[3] is not None:
+                row[3] = _num(row[3] * k)
+        if w.tf == LABEL:
+            storage.window_upsert(asset, w.start, strike=_num(s))
+        else:
+            storage.w4_upsert(asset, w.start, strike=_num(s))
+
+
+def on_official(asset: str, start: int, strike: float) -> None:
+    """v3.3.13: официальный страйк окна (Gamma, priceToBeat) — он же официальный итог прошлого окна: в архив пишем его,
+    а не нашу оценку; прошлому окну без исхода он сразу даёт исход."""
+    prev = start - STEP
+    if storage.window_get(asset, start):
+        storage.window_upsert(asset, start, k_twap=_num(strike))
+    row = storage.window_get(asset, prev)
+    if not row:
+        return
+    fields = {"end_twap": _num(strike)}
+    k = exch_feed.official(asset, prev)
+    if k is not None:
+        fields["k_twap"] = _num(k)
+        o = "UP" if strike >= k else "DOWN"
+        if not row["outcome"] and row["early_outcome"] != o:
+            fields["early_outcome"] = o
+            _outcomes[(asset, prev)] = o
+    storage.window_upsert(asset, prev, **fields)
+
+
+chainlink_feed.add_rebuild_listener(on_price_rebuild)
+exch_feed.add_official_listener(on_official)
+
+
 def _sample(w: Win, now: float) -> None:
     """Точка пути 5m: [секунд до конца, ask UP, ask DOWN, цена Chainlink, ATR, bid UP, bid DOWN,
     объём ask UP, объём ask DOWN, объём bid UP, объём bid DOWN] — как у бота позднего входа."""
@@ -352,10 +403,15 @@ def resolve_pending(now: float | None = None) -> int:
             continue
         _pending.remove(w)
         # Формула Polymarket: средняя Chainlink за последние 60 с окна против средней за 60 с до его старта
-        k_tw = chainlink_feed.twap(w.asset, w.start - chainlink_feed.TWAP_SEC, w.start)
-        e_tw = chainlink_feed.twap(w.asset, w.end - chainlink_feed.TWAP_SEC, w.end) if cl_end is not None else None
+        k_tw = chainlink_feed.boundary_avg(w.asset, w.start)
+        e_tw = chainlink_feed.boundary_avg(w.asset, w.end) if cl_end is not None else None
+        off_k, off_e = exch_feed.official(w.asset, w.start), exch_feed.official(w.asset, w.end)
+        k_tw, e_tw = off_k if off_k is not None else k_tw, off_e if off_e is not None else e_tw
         extra = {k: _num(v) for k, v in (("cl_end", cl_end), ("k_twap", k_tw), ("end_twap", e_tw)) if v is not None}
-        if not w.early_set and ((k_tw is not None and e_tw is not None) or (w.strike and cl_end)):
+        exact = off_k is not None and off_e is not None
+        near = (not exact and k_tw is not None and e_tw is not None
+                and abs(e_tw - k_tw) / k_tw * 100 < chainlink_feed.min_gap(w.asset))   # биржи: сторону не различить
+        if not w.early_set and not near and ((k_tw is not None and e_tw is not None) or (w.strike and cl_end)):
             w.early_set = True
             if k_tw is not None and e_tw is not None:
                 o = "UP" if e_tw >= k_tw else "DOWN"

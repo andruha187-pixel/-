@@ -198,14 +198,8 @@ def z_fast(pos: Pos, now: float) -> tuple[float | None, str]:
             return None, "нет свежих цен"
         est, src = float(cl), "Chainlink"
     t_left = pos.end - now
-    span = chainlink_feed.TWAP_SEC
-    proj = est
-    if t_left < span:
-        a = pos.end - span
-        part = chainlink_feed.twap(pos.asset, a, now) if now - a >= 1.0 else None
-        if part is not None:
-            w = (span - t_left) / span
-            proj = w * part + (1 - w) * est
+    pr = chainlink_feed.projection(pos.asset, pos.end, now, est)
+    proj = pr[0] if pr is not None else est
     margin = (proj - pos.k) if pos.side == "UP" else (pos.k - proj)
     sf = sigma_f(sigma(pos.asset, now), t_left) * pos.k
     if sf <= 0:
