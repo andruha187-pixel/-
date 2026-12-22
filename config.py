@@ -309,6 +309,30 @@ class Settings:
     ETHC2_CROSS_PCT: float = _get_float("ETHC2_CROSS_PCT", 0.04)
     ETHC2_STAKE_USDC: float = _get_float("ETHC2_STAKE_USDC", 5.0)
     ETHC2_STAKE_PCT: float = _get_float("ETHC2_STAKE_PCT", 0.0)
+    # --- 🏃 Погоня-3 (ethc3, v3.3.14) — то же правило, но по спотовой цене Binance прямо сейчас (🏃 и 🏃-2 видят цену с той
+    # задержкой ~2 с, с которой приходил Chainlink). Отдельная стратегия, только тест, пока не включишь реал. Архив
+    # 20.10–30.11 и 18–21.12 (время пересечения — по каждой сделке Binance, покупка — по стакану через 0.2–0.8 с): порог
+    # ±0.04% — BTC за 118–30 с: 124 покупки, 76% выигрышей при цене 0.54, +49 ±11% на ставку (без цен ниже 0.30 — +38%);
+    # ETH за 90–30 с: 40 покупок, 72% при 0.56, +32 ±14%, раньше 90 с у ETH — около нуля. Та же покупка через ~2 с (так
+    # видят цену 🏃 и 🏃-2): BTC +19 ±24%. У 58% сигналов BTC и 75% ETH цена за эти доли секунды успевает уйти — поэтому
+    # тест покупает не по цене сигнала, а по стакану через ETHC3_TEST_DELAY_MS (реальный ордер идёт ~180 мс, наш стакан
+    # отстаёт на ~25 мс; с запасом).
+    ETHC3_ON: bool = _get_bool("ETHC3_ON", True)
+    ETHC3_LIVE: bool = _get_bool("ETHC3_LIVE", False)
+    ETHC3_COINS: str = os.getenv("ETHC3_COINS", "eth,btc")
+    ETHC3_LIVE_COINS: str = os.getenv("ETHC3_LIVE_COINS", "eth,btc")
+    ETHC3_FROM_SEC: int = _get_int("ETHC3_FROM_SEC", 118)
+    ETHC3_TO_SEC: int = _get_int("ETHC3_TO_SEC", 30)
+    ETHC3_ETH_FROM_SEC: int = _get_int("ETHC3_ETH_FROM_SEC", 90)
+    ETHC3_ETH_TO_SEC: int = _get_int("ETHC3_ETH_TO_SEC", 30)
+    ETHC3_CROSS_PCT: float = _get_float("ETHC3_CROSS_PCT", 0.04)
+    ETHC3_LAG: float = _get_float("ETHC3_LAG", 0.10)
+    ETHC3_MAX_PRICE: float = _get_float("ETHC3_MAX_PRICE", 0.65)
+    ETHC3_STAKE_USDC: float = _get_float("ETHC3_STAKE_USDC", 5.0)
+    ETHC3_STAKE_PCT: float = _get_float("ETHC3_STAKE_PCT", 0.0)
+    ETHC3_TEST_DELAY_MS: int = _get_int("ETHC3_TEST_DELAY_MS", 250)       # тест покупает по стакану через столько
+    ETHC3_PRICE_MAX_AGE_MS: int = _get_int("ETHC3_PRICE_MAX_AGE_MS", 1500)   # цена Binance старше — не входим
+    ETHC3_MAX_LAG_MS: int = _get_int("ETHC3_MAX_LAG_MS", 300)     # стакан отстаёт от биржи больше — не входим (решают доли с)
 
     # --- 🔎 Поиск чужих ботов на GitHub (кнопка в «📤 Файлы»). Токен — classic, без галочек; можно и прислать боту ---
     GITHUB_TOKEN: str = os.getenv("GITHUB_TOKEN", "")
@@ -330,9 +354,17 @@ class Settings:
 
     # --- Цена Chainlink (по ней Polymarket решает исход 5m) ---
     CHAINLINK_MAX_AGE_SEC: float = _get_float("CHAINLINK_MAX_AGE_SEC", 5.0)
+    # v3.3.13: 21.12.2026 в 16:58:50 UTC Polymarket выключил старую открытую ленту цен (RTDS); в новой (PolyBolt) цена
+    # Chainlink — только с личным ключом Chainlink. Нет ключа — цену дают биржи (Binance + Coinbase) в масштабе Chainlink
+    # со сверкой по официальному страйку каждого окна (src/exch_feed.py).
+    # PRICE_SOURCE: auto — Chainlink, если есть ключ и поток жив, иначе биржи; chainlink / exch — только этот источник.
+    PRICE_SOURCE: str = os.getenv("PRICE_SOURCE", "auto")
+    CHAINLINK_API_KEY: str = os.getenv("CHAINLINK_API_KEY", "")            # поле «Username» ключа Chainlink Data Streams
+    EXCH_DELAY_SEC: float = _get_float("EXCH_DELAY_SEC", 1.6)             # цену бирж показываем с такой же задержкой, с
+    # какой приходил Chainlink (правила подбирались на ней)
     CHAINLINK_USE_POLYBOLT: bool = _get_bool("CHAINLINK_USE_POLYBOLT", True)
     CHAINLINK_POLYBOLT_URL: str = os.getenv("CHAINLINK_POLYBOLT_URL", "wss://ws-live-v2.polymarket.com/ws")
-    CHAINLINK_USE_RTDS: bool = _get_bool("CHAINLINK_USE_RTDS", True)
+    CHAINLINK_USE_RTDS: bool = _get_bool("CHAINLINK_USE_RTDS", False)     # лента отключена Polymarket — не ходим
     CHAINLINK_RTDS_URL: str = os.getenv("CHAINLINK_RTDS_URL", "wss://ws-live-data.polymarket.com")
     POLY_API_KEY: str = os.getenv("POLY_API_KEY", "")
     POLY_API_SECRET: str = os.getenv("POLY_API_SECRET", "")
