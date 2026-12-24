@@ -334,6 +334,63 @@ class Settings:
     ETHC3_PRICE_MAX_AGE_MS: int = _get_int("ETHC3_PRICE_MAX_AGE_MS", 1500)   # цена Binance старше — не входим
     ETHC3_MAX_LAG_MS: int = _get_int("ETHC3_MAX_LAG_MS", 300)     # стакан отстаёт от биржи больше — не входим (решают доли с)
 
+    # --- 🧮 Запас, 🧮 Запас-2, 🪂 Просадка и 🏃 Погоня-4 (v3.3.15, src/zapas.py): BTC и ETH, окна 5m. Запас — во сколько
+    # раз прогноз отрыва итога от страйка больше обычного хода цены за оставшееся время (σ по секундным ценам Binance за
+    # 1 мин, 5 мин и час, src/volfeed.py). Разбор 24.12, вход через 0.25–2 с после сигнала, комиссия учтена.
+    # 🧮 (≥2.25): за 45–5 с, лидер 0.95–0.99 — 984 входа за 20.10–24.12, 4 разворота, +1.1% на ставку, все 7 отрезков в плюсе.
+    # 🧮-2 (≥2.0): ставок вчетверо больше; на настоящем стакане 28.11–23.12 — 651 вход, 1 разворот, +1.3%, но до 16.11 полоса
+    # 2.0–2.25 давала ноль — поэтому отдельной стратегией.
+    ZAP_ON: bool = _get_bool("ZAP_ON", True)
+    ZAP_LIVE: bool = _get_bool("ZAP_LIVE", False)
+    ZAP_Z: float = _get_float("ZAP_Z", 2.25)
+    ZAP2_ON: bool = _get_bool("ZAP2_ON", True)
+    ZAP2_LIVE: bool = _get_bool("ZAP2_LIVE", False)
+    ZAP2_Z: float = _get_float("ZAP2_Z", 2.0)
+    ZAP_COINS: str = os.getenv("ZAP_COINS", "btc,eth")         # дальше — стартовые значения обеих
+    ZAP_FROM_SEC: int = _get_int("ZAP_FROM_SEC", 45)
+    ZAP_TO_SEC: int = _get_int("ZAP_TO_SEC", 5)
+    ZAP_MIN_PRICE: float = _get_float("ZAP_MIN_PRICE", 0.95)
+    ZAP_MAX_PRICE: float = _get_float("ZAP_MAX_PRICE", 0.99)
+    ZAP_STAKE_USDC: float = _get_float("ZAP_STAKE_USDC", 5.0)
+    ZAP_STAKE_PCT: float = _get_float("ZAP_STAKE_PCT", 0.0)
+    # ➕ докупка, пока цена держится: за ≤25 с до конца при запасе ≥2.25 — 138 случаев на архиве, ни одного разворота, +2%
+    ZAP_ADD_PCT: float = _get_float("ZAP_ADD_PCT", 50.0)       # % ставки 🧮; 0 — не докупать
+    ZAP_ADD_SEC: int = _get_int("ZAP_ADD_SEC", 25)
+    ZAP_ADD_Z: float = _get_float("ZAP_ADD_Z", 2.25)
+    # 🪂: запас ≥1, а лидер всего 0.40–0.80, за 60–4 с. BTC 28.11–23.12, настоящий стакан: 146 покупок, 93%, +30% на ставку;
+    # после 18.12 (новый движок) — 26, 85%, +17%. ETH слабее (+8 ±6%) — реальные по умолчанию только BTC. Запас ушёл в минус —
+    # такая же покупка теряет 20–50%, поэтому просадку без запаса не трогаем.
+    DIP_ON: bool = _get_bool("DIP_ON", True)
+    DIP_LIVE: bool = _get_bool("DIP_LIVE", False)
+    DIP_COINS: str = os.getenv("DIP_COINS", "btc,eth")
+    DIP_LIVE_COINS: str = os.getenv("DIP_LIVE_COINS", "btc")
+    DIP_FROM_SEC: int = _get_int("DIP_FROM_SEC", 60)
+    DIP_TO_SEC: int = _get_int("DIP_TO_SEC", 4)
+    DIP_MIN_PRICE: float = _get_float("DIP_MIN_PRICE", 0.40)
+    DIP_MAX_PRICE: float = _get_float("DIP_MAX_PRICE", 0.80)
+    DIP_Z: float = _get_float("DIP_Z", 1.0)
+    # 🏃-4: то же правило раньше последней минуты (285–61 с), только BTC: 28.11–23.12 — 754 входа, 85% при цене 0.75, +12.5 ±2%
+    # на ставку, 22 дня из 24 в плюсе; с 18.12 — 83 входа, +14 ±5%; вторая независимая запись стакана — 589 входов, +13 ±2%
+    ETHC4_ON: bool = _get_bool("ETHC4_ON", True)
+    ETHC4_LIVE: bool = _get_bool("ETHC4_LIVE", False)
+    ETHC4_COINS: str = os.getenv("ETHC4_COINS", "btc")
+    ETHC4_LIVE_COINS: str = os.getenv("ETHC4_LIVE_COINS", "btc")
+    ETHC4_FROM_SEC: int = _get_int("ETHC4_FROM_SEC", 285)
+    ETHC4_TO_SEC: int = _get_int("ETHC4_TO_SEC", 61)
+    DIP_STAKE_USDC: float = _get_float("DIP_STAKE_USDC", 5.0)
+    DIP_STAKE_PCT: float = _get_float("DIP_STAKE_PCT", 0.0)
+    # 🛑 стоп по запасу (не по цене: стоп на 0.80 срабатывал зря 20 раз из 21): лидер по расчёту сменился — другая сторона
+    # на столько же акций, пока она не дороже ZAP_STOP_MAX
+    ZAP_STOP: bool = _get_bool("ZAP_STOP", True)
+    ZAP_STOP_Z: float = _get_float("ZAP_STOP_Z", -0.25)
+    DIP_STOP: bool = _get_bool("DIP_STOP", True)
+    DIP_STOP_Z: float = _get_float("DIP_STOP_Z", -0.25)
+    ZAP_STOP_MAX: float = _get_float("ZAP_STOP_MAX", 0.95)
+    # 🛑 — только в последние N с: у 🏃-4 раньше он прибыль съедал (с 18.12: +14% → +5% на ставку), а в последнюю минуту
+    # помогает (за 28.11–23.12: +12.5% → +14%, разброс меньше)
+    ZAP_STOP_FROM_SEC: int = _get_int("ZAP_STOP_FROM_SEC", 60)
+    ZAP_MIN_GAP_PCT: float = _get_float("ZAP_MIN_GAP_PCT", 0.01)   # ближе к страйку ошибка цены бирж может поменять сторону
+
     # --- 🔎 Поиск чужих ботов на GitHub (кнопка в «📤 Файлы»). Токен — classic, без галочек; можно и прислать боту ---
     GITHUB_TOKEN: str = os.getenv("GITHUB_TOKEN", "")
 
