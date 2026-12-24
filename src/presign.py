@@ -1,5 +1,5 @@
 """
-Пул предподписанных ордеров 🔒 Замка, 🛡 Сейфа, ⚡ Импульса, 🏃 Погони ETH и 👣 Следа.
+Пул предподписанных ордеров 🔒 Замка, 🛡 Сейфа, ⚡ Импульса, 🏃 Погони, 👣 Следа, 🧮 Запаса и 🪂 Просадки.
 
 🛡: за SAFE_PRESIGN_LEAD_SEC до участка входа (у BTC — с 62 с до конца, у остальных — с 15 с) — по каждому токену окна
 столько ордеров, сколько ордеров за окно (safe_tries): FAK BUY на сумму ставки с потолком safe_pmax.
@@ -10,6 +10,9 @@ BUY на сумму ставки с потолком «💰 Реал до» (imp
 
 👣: за FOLLOW_PRESIGN_LEAD_SEC до участка сигналов — по каждому токену текущих окон BTC (5m и 15m) по одному ордеру на
 каждую нужную сумму: вся ставка, первая часть 🪜 и остаток 🪜 (потолок follow_pmax).
+
+🧮 Запас, 🪂 Просадка и 🏃 Погоня-4 (v3.3.15, src/zapas.py): вход — как у 🏃 (потолок «💲 Цена»); после реальной покупки сразу
+подписываются ➕ докупка (тот же токен) и лесенка ордеров 🛑 стопа на другую сторону (STOP_CAPS).
 
 За LOCK_PRESIGN_LEAD_SEC секунд до участка входа (по умолчанию 10) бот подписывает по каждому токену текущего окна (UP и DOWN) столько
 ордеров, сколько попыток на окно (lock_tries): FAK BUY на сумму ставки с потолком lock_pmax. В момент сигнала готовый
@@ -22,6 +25,7 @@ BUY на сумму ставки с потолком «💰 Реал до» (imp
 не причина (v3.3.4): реальные ордера просто не шлются 30 с, предподпись остаётся.
 """
 from __future__ import annotations
+import asyncio
 import logging
 import time
 from dataclasses import dataclass
@@ -29,6 +33,7 @@ from dataclasses import dataclass
 log = logging.getLogger("presign")
 
 SIGN_MS_KEEP = 50
+WAIT_SEC = 10.0             # дольше очереди на подпись по одному токену не ждём
 
 
 @dataclass
@@ -70,11 +75,15 @@ def disable(reason: str) -> None:
 
 async def prepare(tokens: list[str], cap: float, want: float, n: int, end_ts: int) -> int:
     """Дописать пул до n ордеров на каждый токен (тот же потолок и сумма). Ордера на другие суммы/потолки по тому же
-    токену остаются (🔒 и 👣 торгуют одними токенами BTC 5m: $5 по ≤0.98 и $20/$60/$80 по ≤0.99). Возвращает, сколько
-    подписали сейчас."""
+    токену остаются (🔒 и 👣 торгуют одними токенами BTC 5m: $5 по ≤0.98 и $20/$60/$80 по ≤0.99). Токен как раз
+    подписывают для другой стратегии — ждём очереди (v3.3.15; раньше пропускали, и второй стратегии готовых не
+    доставалось). Возвращает, сколько подписали сейчас."""
     from src import polymarket_client
     made = 0
     for token in tokens:
+        t_wait = time.monotonic()
+        while token in _busy and time.monotonic() - t_wait < WAIT_SEC:
+            await asyncio.sleep(0.02)
         if not status["enabled"] or not token or token in _busy:
             continue
         _busy.add(token)
@@ -88,6 +97,7 @@ async def prepare(tokens: list[str], cap: float, want: float, n: int, end_ts: in
                 have += 1
                 made += 1
                 status["signed"] += 1
+                await asyncio.sleep(0)                    # подпись считает процессор — между ордерами пускаем остальных
             status.update(ok=True, error="")
         except polymarket_client.PresignUnsupported as exc:
             disable(str(exc))
@@ -134,7 +144,7 @@ def status_text(enabled_by_config: bool) -> str:
     if not status["enabled"]:
         return f"❌ не работает: {status['error'] or 'ошибка SDK'} — ордера идут обычной отправкой"
     if status["ok"] is None:
-        return "ещё не было (подписывает, когда 🔒, 🛡, ⚡, 🏃 или 👣 в 🔴 реально и бот в LIVE)"
+        return "ещё не было (подписывает, когда 🔒, 🛡, ⚡, 🏃, 👣, 🧮 или 🪂 в 🔴 реально и бот в LIVE)"
     ms = sign_ms()
     from src import polymarket_client
     meth = polymarket_client.post_method()

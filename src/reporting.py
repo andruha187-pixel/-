@@ -117,7 +117,7 @@ def build_files(since_ts: int = 0, now: float | None = None) -> list[tuple[str, 
     la = storage.lock_attempts_export(since_ts)
     if la:
         files.append((_write(f"{base}_lock_attempts.csv", _csv_bytes(storage.LOCK_COLUMNS, la)),
-                      f"🔒🛡⚡🏃 Попытки Замка, Сейфа, Импульса и Погони: {len(la)}"))
+                      f"🔒🛡⚡🏃🧮🪂 Попытки Замка, Сейфа, Импульса, Погони, Запаса и Просадки: {len(la)}"))
     hl = storage.health_export(max(since_ts, now - 7 * DAY))
     if hl:
         files.append((_write(f"{base}_health.csv", _csv_bytes(storage.HEALTH_COLUMNS, hl)),

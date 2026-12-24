@@ -560,7 +560,8 @@ def trade_settle(trade_id: int, outcome: str, pnl_usdc: float) -> bool:
 
 
 _GROUP = {"follow": ("follow", "follow15"),     # 👣: ставки окон 5m и 15m — одна стратегия на экране
-          "followc": ("followc", "followc15")}  # ⛓ — так же
+          "followc": ("followc", "followc15"),  # ⛓ — так же
+          "zap": ("zap", "zaph")}               # 🧮: ставка и ➕ докупка
 
 
 def trades_since(since_ts: int, strategy: str | None = None) -> list[dict]:

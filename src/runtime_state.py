@@ -4,10 +4,11 @@
 
 Стратегии — по префиксу: safe (🛡 Сейф 5m), imp (⚡ Импульс 5m), lock (🔒 Замок 5m), follow (👣 След), followc (⛓ След по
 блокчейну), ethv (🎯 Недооценка ETH), ethc (🏃 Погоня: ETH и с v3.3.8 BTC), ethc2 (🏃 Погоня-2, порог ±0.04%, v3.3.10), ethc3
-(🏃 Погоня-3 — по цене Binance прямо сейчас, v3.3.14). ↩️ Откат (reb) и 🕓 Фаворит 4h (f4) убраны: их старые настройки
-в базе просто не читаются. flip_* — 🛡 Переворот (хедж реальной покупки, исполнившейся намного дешевле сигнала).
-У каждой: вкл/выкл (_on),
-🔴 реально (_live, иначе только тест), монеты (_coins), ставка: $ (_stake) или % банка (_pct, режим _mode).
+(🏃 Погоня-3 — по цене Binance прямо сейчас, v3.3.14), ethc4 (🏃 Погоня-4 — по запасу), zap и zap2 (🧮 Запас и 🧮 Запас-2),
+dip (🪂 Просадка) — v3.3.15. ↩️ Откат (reb) и 🕓 Фаворит 4h (f4) убраны: их старые настройки в базе просто не читаются.
+flip_* — 🛡 Переворот (хедж реальной покупки, исполнившейся намного дешевле сигнала).
+У каждой: вкл/выкл (_on), 🔴 реально (_live, иначе только тест), монеты (_coins), ставка: $ (_stake) или % банка (_pct,
+режим _mode).
 """
 from __future__ import annotations
 import builtins
@@ -15,7 +16,8 @@ import builtins
 from config import settings
 from src import storage
 
-STRATS = ("safe", "imp", "lock", "follow", "followc", "ethv", "ethc", "ethc2", "ethc3")
+STRATS = ("safe", "imp", "lock", "follow", "followc", "ethv", "ethc", "ethc2", "ethc3", "ethc4", "zap", "zap2", "dip")
+MARGIN = ("zap", "zap2", "dip", "ethc4")     # 🧮 / 🧮-2 / 🪂 / 🏃-4 (src/zapas.py): одинаковый набор настроек
 PRICE_LIMITS = (0.05, 0.99)
 STAKE_LIMITS = (1.0, 1000.0)
 PCT_LIMITS = (0.1, 100.0)
@@ -33,7 +35,7 @@ def _coins_csv(v) -> str:
     return ",".join(sorted(dict.fromkeys(ok), key=lambda a: settings.ASSETS.index(a)))
 
 
-CHASE_ASSETS = ("eth", "btc")       # 🏃: таблицы «обычной» цены есть для ETH и BTC (v3.3.8)
+CHASE_ASSETS = ("eth", "btc")       # 🏃: таблицы «обычной» цены есть для ETH и BTC (v3.3.8); 🧮 и 🪂 — тоже только они
 
 
 def _chase_coins(v) -> str:
@@ -133,6 +135,15 @@ def _strat_defaults(p: str, on: bool, live: bool, coins: str, usd: float, pct: f
             f"{p}_mode": "pct" if pct > 0 else "usd", f"{p}_pct": _pct(pct if pct > 0 else 1.0)}
 
 
+def _margin_defaults(p: str, on: bool, live: bool, z: float, pre: str) -> dict:
+    """🧮 / 🧮-2 / 🪂 / 🏃-4: участок, цена, запас, стоп — из настроек {pre}_*."""
+    g = lambda k: getattr(settings, f"{pre}_{k}")  # noqa: E731
+    return {**_strat_defaults(p, on, live, g("COINS"), g("STAKE_USDC"), g("STAKE_PCT"), coins_fn=_chase_coins),
+            f"{p}_from": _sec(6, 290)(max(g("FROM_SEC"), g("TO_SEC"))), f"{p}_to": _sec(3, 289)(min(g("FROM_SEC"), g("TO_SEC"))),
+            f"{p}_pmin": _price(min(g("MIN_PRICE"), g("MAX_PRICE"))), f"{p}_pmax": _price(max(g("MIN_PRICE"), g("MAX_PRICE"))),
+            f"{p}_z": _range(0.3, 10)(z), f"{p}_stop": bool(g("STOP")), f"{p}_stop_z": _range(-5, 2)(g("STOP_Z"))}
+
+
 _DEFAULTS = {
     "dry_run": settings.DRY_RUN,
     "stop": max(0.0, settings.STOP_USDC),
@@ -230,6 +241,17 @@ _DEFAULTS = {
     "ethc_cross": _range(0.01, 0.4)(settings.ETHC_CROSS_PCT),
     "ethc_lag": _range(0.02, 0.5)(settings.ETHC_LAG),
     "ethc_chase": bool(settings.ETHC_CHASE),   # 🏃 Догон (v3.3.7): реальный ордер сразу с потолком «💲 Цена до»
+    # 🧮 Запас, 🧮 Запас-2 и 🪂 Просадка (v3.3.15)
+    **_margin_defaults("zap", settings.ZAP_ON, settings.ZAP_LIVE, settings.ZAP_Z, "ZAP"),
+    **_margin_defaults("zap2", settings.ZAP2_ON, settings.ZAP2_LIVE, settings.ZAP2_Z, "ZAP"),
+    **_margin_defaults("dip", settings.DIP_ON, settings.DIP_LIVE, settings.DIP_Z, "DIP"),
+    **_margin_defaults("ethc4", settings.ETHC4_ON, settings.ETHC4_LIVE, settings.DIP_Z, "DIP"),
+    "ethc4_coins": _chase_coins(settings.ETHC4_COINS), "ethc4_live_coins": _chase_coins(settings.ETHC4_LIVE_COINS),
+    "ethc4_from": _sec(6, 290)(max(settings.ETHC4_FROM_SEC, settings.ETHC4_TO_SEC)),
+    "ethc4_to": _sec(3, 289)(min(settings.ETHC4_FROM_SEC, settings.ETHC4_TO_SEC)),
+    "zap_add_pct": _range(0, 200)(settings.ZAP_ADD_PCT), "zap_add_sec": _sec(5, 60)(settings.ZAP_ADD_SEC),
+    "zap_add_z": _range(0.5, 10)(settings.ZAP_ADD_Z),
+    "dip_live_coins": _chase_coins(settings.DIP_LIVE_COINS),
     "last_report_day": 0,
 }
 
@@ -258,17 +280,22 @@ _CASTERS = {
     "ethc3_from": _sec(31, 120), "ethc3_to": _sec(30, 119), "ethc3_eth_from": _sec(31, 120),
     "ethc3_eth_to": _sec(30, 119), "ethc3_pmax": _price, "ethc3_cross": _range(0.01, 0.4),
     "ethc3_lag": _range(0.02, 0.5), "ethc3_chase": _bool, "ethc3_live_coins": _chase_coins,
+    "zap_add_pct": _range(0, 200), "zap_add_sec": _sec(5, 60), "zap_add_z": _range(0.5, 10), "dip_live_coins": _chase_coins,
+    "ethc4_live_coins": _chase_coins,
 }
 for _p in STRATS:
     _CASTERS.update({f"{_p}_on": _bool, f"{_p}_live": _bool, f"{_p}_stake": _stake, f"{_p}_mode": _mode,
-                     f"{_p}_pct": _pct, f"{_p}_coins": (_eth_only if _p == "ethv" else _chase_coins if _p.startswith("ethc")
-                                                         else _coins_csv)})
+                     f"{_p}_pct": _pct, f"{_p}_coins": (_eth_only if _p == "ethv" else _chase_coins
+                                                         if _p.startswith("ethc") or _p in MARGIN else _coins_csv)})
+for _p in MARGIN:
+    _CASTERS.update({f"{_p}_from": _sec(6, 290), f"{_p}_to": _sec(3, 289), f"{_p}_pmin": _price, f"{_p}_pmax": _price,
+                     f"{_p}_z": _range(0.3, 10), f"{_p}_stop": _bool, f"{_p}_stop_z": _range(-5, 2)})
 
 _state: dict = dict(_DEFAULTS)
 
 
 MIGRATIONS = ("migr_safe_price_1213", "migr_follow_auto_1215", "migr_ethc_btc_1217", "migr_ethc2_1218",
-              "migr_ethc3_1222")
+              "migr_ethc3_1222", "migr_zap_1224")
 OLD_FOLLOW_SIZES = (50.0, 75.0)          # размеры старого списка по умолчанию — он так не ставит (разбор 15.12)
 
 
@@ -339,6 +366,14 @@ def _migrate(stored: dict) -> None:
             if f"ethc2_{k}" in stored:
                 _try_set(f"ethc3_{k}", get(f"ethc2_{k}"))
         storage.set_setting("migr_ethc3_1222", 1)
+    if "migr_zap_1224" not in stored:
+        # 🧮 и 🪂 (v3.3.15): ставки — как у похожих по риску: 🧮 и 🧮-2 (0.95–0.99) — как у ⛓, 🪂 и 🏃-4 — как у 🏃-2. Реал
+        # выключен.
+        for new, old in (("zap", "followc"), ("zap2", "followc"), ("dip", "ethc2"), ("ethc4", "ethc2")):
+            for k in ("stake", "mode", "pct"):
+                if f"{old}_{k}" in stored:
+                    _try_set(f"{new}_{k}", get(f"{old}_{k}"))
+        storage.set_setting("migr_zap_1224", 1)
 
 
 def _try_set(key: str, value) -> None:

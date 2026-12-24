@@ -42,7 +42,7 @@ from dataclasses import dataclass, field
 import websockets
 
 from config import settings
-from src import chainlink_feed, gamma
+from src import chainlink_feed, gamma, volfeed
 
 log = logging.getLogger("exch_feed")
 
@@ -117,6 +117,7 @@ def reset() -> None:
         d.clear()
     _off_delay.clear()
     _last_sec.update(t=0, since=0.0)
+    volfeed.reset()
 
 
 def add_official_listener(fn) -> None:
@@ -180,6 +181,7 @@ def on_candle(asset: str, t: int, price: float, rx: float | None = None) -> None
     _src[BIN].last_rx = _now() if rx is None else rx
     if price > 0:
         _put(BIN, asset, t, price)
+        volfeed.put(asset, t, price)                 # v3.3.15: час секундных цен — для 🧮 и 🪂
 
 
 def on_quote(asset: str, mid: float, rx: float | None = None) -> None:

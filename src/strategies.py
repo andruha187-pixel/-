@@ -42,6 +42,11 @@
 ⛓ След-блокчейн (followc, v3.3) — те же входы hanbaoji888, что у 👣, но его сделки бот видит в блокчейне Polygon
    (src/chain_follow.py), а не угадывает по «почерку». Ставки окон 15m — followc15. v3.3.1 — контракт крипто-рынков
    0xe333…, проверка при подключении и сверка с историей; v3.3.2 — ⚡ опрос узла в зоне ставок (подписка глохла).
+🧮 Запас, 🧮 Запас-2, 🪂 Просадка и 🏃 Погоня-4 (zap, zap2, dip, ethc4; v3.3.15, src/zapas.py) — по запасу: отрыв прогноза
+   итога от страйка в «сигмах» обычного хода цены (src/volfeed.py: секундные цены Binance за 1 мин, 5 мин и час). 🧮 —
+   последние 45 с, запас большой, лидер 0.95–0.99; 🪂 — последняя минута, запас ещё есть, а лидер подешевел до 0.40–0.80;
+   🏃-4 — то же, что 🪂, но весь остаток окна до последней минуты, только BTC: Polymarket не догнал Binance.
+   ➕ докупка, пока цена держится (zaph), 🛑 стоп по запасу.
 🛡 Переворот (v3.3, src/flip_guard.py) — у реальных 🔒/🛡/👣/⛓: исполнилось на ≥ flip_gap дешевле ask сигнала — сразу
    другая сторона на столько же акций, если пара ≤ flip_pair.
 
@@ -76,10 +81,17 @@ META = {
     "ethc": {"name": "🏃 Погоня 5m", "short": "🏃 Погоня", "tf": "5m"},      # v3.3.8: ETH и BTC
     "ethc2": {"name": "🏃 Погоня-2 5m", "short": "🏃 Погоня-2", "tf": "5m"},  # v3.3.10: то же, порог ±0.04%
     "ethc3": {"name": "🏃 Погоня-3 5m (быстрая)", "short": "🏃 Погоня-3", "tf": "5m"},  # v3.3.14: цена Binance «сейчас»
+    "zap": {"name": "🧮 Запас 5m", "short": "🧮 Запас", "tf": "5m"},          # v3.3.15 (src/zapas.py)
+    "zap2": {"name": "🧮 Запас-2 5m (от 2.0)", "short": "🧮 Запас-2", "tf": "5m"},
+    "zaph": {"name": "➕ Запас: докупка", "short": "➕ Докупка", "tf": "5m"},  # ставки ➕ — в счёт 🧮
+    "dip": {"name": "🪂 Просадка 5m", "short": "🪂 Просадка", "tf": "5m"},
+    "ethc4": {"name": "🏃 Погоня-4 5m (по запасу)", "short": "🏃 Погоня-4", "tf": "5m"},
 }
-ORDER = ("safe", "imp", "lock", "follow", "followc", "ethv", "ethc", "ethc2", "ethc3")
+ORDER = ("safe", "imp", "lock", "follow", "followc", "ethv", "ethc", "ethc2", "ethc3", "ethc4", "zap", "zap2", "dip")
 CHASE = ("ethc", "ethc2", "ethc3")   # 🏃 — одно правило, у каждой свои настройки, друг другу не мешают
 QUICK = ("ethc3",)                   # 🏃 по спотовой цене Binance прямо сейчас; тест — с задержкой реального ордера
+MARGIN = ("zap", "zap2", "zaph", "dip", "ethc4")   # 🧮 / ➕ / 🪂 / 🏃-4 (src/zapas.py): реальный ордер сразу с потолком цены, тест — с задержкой
+MARGIN_POLL_SEC = 0.1                # …и ждут цену до конца участка: как часто проверять условие, пока не купили
 MIN_ORDER_SHARES = 5.0        # меньше 5 акций биржа ордер не берёт
 MIN_TRADE_USDC = 1.0          # тестовая покупка меньше — «мало объёма», пробуем дальше
 PRICE_SLIP = 0.01             # потолок — ask + 1¢, но не выше верхней границы цены стратегии
@@ -114,11 +126,14 @@ _safe_warm = {"ts": 0.0}                       # 🛡 когда последн�
 _wake: dict = {"event": None}
 _quick_zone: set = set()                       # 🏃-3: монеты на участке входа — изменение их цены Binance будит быстрый цикл
 _quick_px: dict = {}                           # монета -> цена Binance, при которой быстрый цикл будили в прошлый раз
+_zap_zone: set = set()                         # 🧮/🪂: то же — монеты, за ценой которых следим прямо сейчас
 _clock = time.time                             # часы 🔒 в реальной покупке (в тестах подменяются)
 
 
 def reset() -> None:
-    from src import chain_follow, flip_guard, follow, hf
+    from src import chain_follow, flip_guard, follow, hf, zapas
+    zapas.reset()
+    _zap_zone.clear()
     follow.reset()
     chain_follow.reset()
     flip_guard.reset()
@@ -175,6 +190,10 @@ def price_range(p: str) -> tuple[float, float]:
         return float(_rs("ethv_pmin")), float(_rs("ethv_pmax"))
     if p in CHASE:
         return 0.01, float(_rs(f"{p}_pmax"))
+    if p in ("zap", "zaph"):
+        return float(_rs("zap_pmin")), float(_rs("zap_pmax"))
+    if p in ("zap2", "dip", "ethc4"):
+        return float(_rs(f"{p}_pmin")), float(_rs(f"{p}_pmax"))
     if p == "lock":
         return float(_rs("lock_pmin")), float(_rs("lock_pmax"))
     if p == "safe":
@@ -246,6 +265,9 @@ def follow_skip_on() -> bool:
 
 
 def rule_text(p: str) -> str:
+    if p in MARGIN:
+        from src import zapas
+        return zapas.rule_text(p)
     if p == "safe":
         long_c = ", ".join(a.upper() for a in runtime_state.long_coins()) or "ни одной"
         return (f"лидер по формуле Polymarket и запас Z (насколько прогноз итоговой средней дальше страйка, в «сигмах» "
@@ -791,7 +813,7 @@ def _sim_log(base: dict, info: dict, asset: str, tf: str, price, spent: float, t
 
 
 async def _enter_sim(p: str, asset: str, tf: str, start: int, info: dict, base: dict, cap: float, usdc: float, now: float,
-                     ctx: dict) -> None:
+                     ctx: dict) -> int | None:
     """Тест 🏃-3 ведёт себя как _enter_live: «ордер» доходит через ETHC3_TEST_DELAY_MS и берёт из стакана всё не дороже
     потолка; не хватило — снова через LIVE_RETRY_SEC, пока условие держится и участок не кончился."""
     t0 = ctx["t0"]
@@ -800,7 +822,10 @@ async def _enter_sim(p: str, asset: str, tf: str, start: int, info: dict, base: 
     spent = shares = 0.0
     tries, last, first = 0, "", None
     cur_cap, cur_ask = cap, info["ask"]
-    for i in range(LIVE_MAX_TRIES):
+    rounds, wait = (1000, MARGIN_POLL_SEC) if p in MARGIN else (LIVE_MAX_TRIES, LIVE_RETRY_SEC)
+    for i in range(rounds):
+        if tries >= LIVE_MAX_TRIES:
+            break
         t_now = now + (time.monotonic() - t0)
         if i:
             ok, again = _reeval(p, asset, start, t_now, side)
@@ -809,7 +834,9 @@ async def _enter_sim(p: str, asset: str, tf: str, start: int, info: dict, base: 
                 break
             if not ok or again.get("side") != side:
                 last = last or again.get("why") or "сторона сменилась"
-                await asyncio.sleep(LIVE_RETRY_SEC)
+                if spent > 0 and p in MARGIN:         # 🧮/🪂: часть купили, условие ушло — больше не добираем (дальше 🛑)
+                    break
+                await asyncio.sleep(wait)
                 continue
             cur_ask = again["ask"]
             cur_cap = round(live_cap(p), 2) if chase_on(p) else min(_cap(p, cur_ask), live_cap(p))
@@ -843,7 +870,7 @@ async def _enter_sim(p: str, asset: str, tf: str, start: int, info: dict, base: 
         await asyncio.sleep(LIVE_RETRY_SEC)
     if first is not None:
         base = dict(base, ts=int(first[0]), t_left=round(info["t_left"] - (first[0] - now), 1), ask=first[1])
-    _sim_log(base, info, asset, tf, round(spent / shares, 4) if shares > 0 else None, spent, tries, last)
+    return _sim_log(base, info, asset, tf, round(spent / shares, 4) if shares > 0 else None, spent, tries, last)
 
 
 async def _quick_path(ctx: dict, token: str) -> None:
@@ -914,10 +941,10 @@ def quick_split_lines(since_ts: int = 0, p: str = "ethc3") -> list[str]:
 
 
 def live_coins(p: str) -> list[str]:
-    """🏃: монеты реальных ставок («💰 Реал», ethc_live_coins); у остальных стратегий — все их монеты."""
-    if p in CHASE:
+    """🏃 и 🪂: монеты реальных ставок («💰 Реал», ethc_live_coins); у остальных стратегий — все их монеты."""
+    if p in CHASE + ("dip", "ethc4"):
         return [a for a in str(_rs(f"{p}_live_coins") or "").split(",") if a]
-    return coins(p)
+    return coins("zap" if p == "zaph" else p)
 
 
 def live_coin_ok(p: str, asset: str) -> bool:
@@ -929,7 +956,7 @@ def chase_on(p: str = "imp") -> bool:
     сигнала + 1¢. ⚡ (v3.3.6): реальные 15–17.12 до 0.70 — исполнилось 2 попытки из 17, цена за 1–4 с уходила вверх
     (0.62 → 0.76 → 0.89), а не исполнившиеся выиграли бы в 80% случаев. 🏃 (v3.3.7): тест 14–17.12 — цена после сигнала
     убегает за 2–4 с (0.10 → 0.67, 0.52 → 0.90)."""
-    return p in FAST and bool(_rs(f"{p}_chase"))
+    return p in MARGIN or (p in FAST and bool(_rs(f"{p}_chase")))
 
 
 def _fast_cfg(p: str) -> dict:
@@ -1028,12 +1055,15 @@ def _reeval(p: str, asset: str, start: int, now: float, side: str | None = None)
         return eval_ethv(w, now)
     if p in CHASE:
         return eval_ethc_hold(w, now, side or "UP", p)
+    if p in MARGIN:
+        from src import zapas
+        return zapas.recheck(p, w, now, side)
     return False, {"why": "стратегия убрана"}
 
 
 def _phase_open(p: str, info: dict) -> bool:
     t = info.get("t_left", 0)
-    if p in CHASE and "t_min" in info:            # 🏃: участок у монет может быть свой
+    if p in CHASE + MARGIN and "t_min" in info:   # 🏃: участок у монет может быть свой
         return info["t_min"] - 1e-9 <= t
     if p in ("imp", "ethv") + CHASE:
         return float(_rs(f"{p}_to")) - 1e-9 <= t
@@ -1061,7 +1091,7 @@ async def _live_order(p: str, token: str, cap: float, usdc: float, meta: dict):
     """Один реальный FAK не дороже cap: (USDC, акций, id, статус) или None — не исполнился. ⚡ и 🏃 с Догоном — готовым
     (подписанным заранее) ордером, если он есть в пуле: потолок известен заранее (v3.3.6–3.3.7). meta["path"] — как ушёл."""
     from src import polymarket_client
-    if p in FAST and _fast_cfg(p)["presign"] and chase_on(p):
+    if p in FAST + MARGIN and _fast_cfg(p)["presign"] and chase_on(p):
         try:
             resp, sent = await _lock_send(token, cap, usdc, meta, use_presign=True)
         except Exception as exc:  # noqa: BLE001
@@ -1128,7 +1158,7 @@ async def _notify_error(p: str, asset: str, exc: BaseException) -> None:
 
 
 async def _enter_live(p: str, asset: str, tf: str, start: int, end: int, info: dict, base: dict, cap: float,
-                      usdc: float, now: float) -> None:
+                      usdc: float, now: float) -> int | None:
     """Реальная покупка: не исполнилось целиком — снова через LIVE_RETRY_SEC, пока условие держится и участок входа не
     кончился; добираем до суммы ставки. В Telegram — итог покупки.
     v3.3.6: каждый ордер — строка в lock_attempts (путь, стакан прямо перед отправкой, ответ биржи, мс от сигнала,
@@ -1144,7 +1174,10 @@ async def _enter_live(p: str, asset: str, tf: str, start: int, end: int, info: d
     first_fill = None
     chase = chase_on(p)
     cur_cap, cur_ask, cur = cap, info["ask"], info
-    for i in range(LIVE_MAX_TRIES):
+    rounds, wait = (1000, MARGIN_POLL_SEC) if p in MARGIN else (LIVE_MAX_TRIES, LIVE_RETRY_SEC)
+    for i in range(rounds):
+        if orders >= LIVE_MAX_TRIES:
+            break
         t_now = now + (time.monotonic() - t0)
         if i:
             ok, again = _reeval(p, asset, start, t_now, side)
@@ -1153,7 +1186,9 @@ async def _enter_live(p: str, asset: str, tf: str, start: int, end: int, info: d
                 break
             if not ok or again.get("side") != side:
                 last = again.get("why") or "сторона сменилась"
-                await asyncio.sleep(LIVE_RETRY_SEC)
+                if spent > 0 and p in MARGIN:         # 🧮/🪂: часть купили, условие ушло — больше не добираем (дальше 🛑)
+                    break
+                await asyncio.sleep(wait)
                 continue
             cur, cur_ask = again, again["ask"]
             if above_live(p, cur_ask):
@@ -1217,16 +1252,22 @@ async def _enter_live(p: str, asset: str, tf: str, start: int, end: int, info: d
         storage.trade_log(**base, price=None, size_usdc=0.0, shares=0.0, fee_usdc=0.0, dry_run=0,
                           status="SKIP_NOFILL", note=note[:300])
         _live_note[p].update(why=last or "не исполнилось", ts=time.time())
-        return
+        return None
     price = round(spent / shares, 4) if shares > 0 else cur_cap
     t_fill, ask_fill = first_fill or (now, info["ask"])
     row = dict(base, ts=int(t_fill), t_left=round(info["t_left"] - (t_fill - now), 1), ask=ask_fill)
-    storage.trade_log(**row, price=price, size_usdc=round(spent, 2), shares=round(shares, 4),
-                      fee_usdc=fee_for(asset, tf, spent, price), dry_run=0, status=status or "matched",
-                      order_id=",".join(oids)[:500], note=note[:300])
+    tid = storage.trade_log(**row, price=price, size_usdc=round(spent, 2), shares=round(shares, 4),
+                            fee_usdc=fee_for(asset, tf, spent, price), dry_run=0, status=status or "matched",
+                            order_id=",".join(oids)[:500], note=note[:300])
     _spawn(refresh_bank(force=True))
-    await notify(f"✅ {META[p]['short']} {asset.upper()}: {side} ${spent:.2f} по {price:.3f}"
-                 + (f" за {mmss(row['t_left'])} до конца" if row["t_left"] else ""))
+    text = (f"✅ {META[p]['short']} {asset.upper()}: {side} ${spent:.2f} по {price:.3f}"
+            + (f" за {mmss(row['t_left'])} до конца" if row["t_left"] else "")
+            + (f", запас {row['z']:.1f}" if p in MARGIN and row.get("z") is not None else ""))
+    if p in MARGIN:                                # сначала вернуть ставку (🛑 следит за ней), сообщение — следом
+        _spawn(notify(text))
+        return tid
+    await notify(text)
+    return tid
 
 
 # ---------------------------------------------------------------- тик ----
@@ -1770,10 +1811,21 @@ def _fast_prep(p: str, w, t_left: float, hi: float, now: float) -> None:
             _presign_started.add(key)
         cap = round(live_cap(p), 2)
         n = max(1, int(cfg["presign_n"]))
+        if p in MARGIN:     # 🧮/🪂: сумму запоминаем на всё окно — при ставке в % банка она успевает чуть измениться, и готовый
+            from src import zapas                                              # ордер не подошёл бы
+            usdc = zapas.freeze(p, w.asset, w.start, cap)
+            n *= max(1, sum(1 for q in zapas.BETS if on(q) and live(q) and live_coin_ok(q, w.asset)
+                            and zapas.frozen(q, w.asset, w.start, cap) == usdc))    # пул общий, если сумма и потолок те же
+            _spawn(_presign_job([w.up, w.down], cap, usdc, n, w.end))
+            return _keep_warm(p, w, t_left, hi, now)
         if p in CHASE:      # 🏃 и 🏃-2 в реале по одной монете берут готовые ордера из общего пула (токен, потолок и сумма
             n *= max(1, sum(1 for q in CHASE if on(q) and live(q) and live_coin_ok(q, w.asset)))   # те же) — каждой свои
         _spawn(_presign_job([w.up, w.down], cap, order_usdc(p, cap), n, w.end))
-    every = cfg["warm_every"]
+    _keep_warm(p, w, t_left, hi, now)
+
+
+def _keep_warm(p: str, w, t_left: float, hi: float, now: float) -> None:
+    every = _fast_cfg(p)["warm_every"]
     if every > 0 and t_left <= hi + settings.LOCK_WARM_SEC + 1e-9 and now - _fast_warm.get(p, 0.0) >= every:
         _fast_warm[p] = now
         _spawn(_warm(w.up))
@@ -1885,9 +1937,9 @@ QUICK_WAKE_PCT = 0.002         # 🏃-3: цена Binance сдвинулась �
 
 
 def _on_quick_price(src: str, mid: float) -> None:
-    """Слушатель цен Binance (src/fastfeed.py): монета на участке входа 🏃-3 и цена сдвинулась — не ждать опроса."""
+    """Слушатель цен Binance (src/fastfeed.py): монета на участке входа 🏃-3, 🧮 или 🪂 и цена сдвинулась — не ждать опроса."""
     from src import fastfeed
-    for asset in _quick_zone:
+    for asset in (*_quick_zone, *_zap_zone):
         if fastfeed.SPOT.get(asset) != src:
             continue
         ref = _quick_px.get(asset)
@@ -1917,7 +1969,7 @@ FAST_MIN_GAP_SEC = 0.02
 async def _lock_loop() -> None:
     """Быстрый цикл 🔒 Замка, 🛡 Сейфа, ⚡ Импульса и 🏃 Погони ETH: на участке входа — по каждому изменению стакана и
     не реже LOCK_POLL_MS / IMP_POLL_MS / ETHC_POLL_MS мс."""
-    from src import fastfeed
+    from src import fastfeed, zapas
     ev = asyncio.Event()
     _wake["event"] = ev
     book_stream.add_listener(_on_book)
@@ -1931,11 +1983,11 @@ async def _lock_loop() -> None:
         last_run = time.monotonic()
         delay = 1.0
         now = time.time()
-        for fn in (lock_tick, safe_tick, imp_tick, ethc_tick):
+        for fn in (lock_tick, safe_tick, imp_tick, ethc_tick, zapas.tick):      # 🧮/🪂 не спешат — последними
             try:
                 delay = min(delay, fn(now))
             except Exception as exc:  # noqa: BLE001
-                log.warning("%s: %s", fn.__name__, exc)
+                log.warning("%s.%s: %s", fn.__module__, fn.__name__, exc)
         try:
             if now - last_trim >= 60:
                 last_trim = now
@@ -2426,7 +2478,8 @@ def _is_buy(t: dict) -> bool:
 
 
 def row_pnl(t: dict, outcome: str) -> float:
-    """Итог ставки; у 👣 с хеджем — вместе с купленной другой стороной (она платит, когда наша сторона проиграла)."""
+    """Итог ставки; у 👣 с хеджем и у 🧮/🪂 со стопом — вместе с купленной другой стороной (она платит, когда наша
+    сторона проиграла)."""
     if not _is_buy(t):
         return 0.0
     pnl = (t["shares"] if outcome == t["side"] else 0.0) - t["size_usdc"] - (t["fee_usdc"] or 0.0)
@@ -2469,7 +2522,8 @@ def settle_text(t: dict, outcome: str, pnl: float) -> str:
     hedge = ""
     if (t.get("hedge_shares") or 0) > 0:
         other = "DOWN" if t["side"] == "UP" else "UP"
-        hedge = f" + 🛡 хедж {other} ${t['hedge_usdc']:.2f} по {t['hedge_price']:.3f}"
+        hedge = (f" + {'🛑 стоп' if t['strategy'] in MARGIN else '🛡 хедж'} {other} ${t['hedge_usdc']:.2f} "
+                 f"по {t['hedge_price']:.3f}")
     return (f"{'🟢' if win else '🔴'} {META[t['strategy']]['short']} {t['asset'].upper()}: исход {outcome}, ставка "
             f"{t['side']} ${t['size_usdc']:.2f} по {t['price']:.3f}{hedge} → {pnl:+.2f} USDC")
 
@@ -2526,7 +2580,8 @@ def _stats(rows: list) -> dict:
             "staked": sum((t["size_usdc"] or 0.0) + (t.get("hedge_usdc") or 0.0) for t in settled),
             "avg_price": (sum(t["price"] for t in bets) / len(bets)) if bets else None,
             "skipped": sum(1 for t in rows if str(t["status"] or "").startswith("SKIP")),
-            "hedged": sum(1 for t in bets if (t.get("hedge_shares") or 0) > 0)}
+            "hedged": sum(1 for t in bets if (t.get("hedge_shares") or 0) > 0 and t.get("strategy") not in MARGIN),
+            "stops": sum(1 for t in bets if (t.get("hedge_shares") or 0) > 0 and t.get("strategy") in MARGIN)}
 
 
 def stats_line(name: str, st: dict) -> str:
@@ -2540,6 +2595,8 @@ def stats_line(name: str, st: dict) -> str:
               + (f" ({st['pnl'] / st['staked'] * 100:+.1f}%)" if st["staked"] else ""))
     if st.get("hedged"):
         s += f", 🛡 с хеджем {st['hedged']}"
+    if st.get("stops"):
+        s += f", 🛑 стопов {st['stops']}"
     return s
 
 
@@ -2569,9 +2626,9 @@ async def run_forever() -> None:
     """Тик раз в секунду: окна (запись, рынки, исходы) и стратегии; отдельно — исходы и итоги (запросы к Gamma) и
     быстрый цикл 🔒 Замка (на его участке входа — каждые LOCK_POLL_MS мс)."""
     await asyncio.sleep(3)
-    from src import chain_follow, fastfeed, follow, hf
+    from src import chain_follow, fastfeed, follow, hf, volfeed
     await asyncio.gather(_tick_loop(), _settle_loop(), _lock_loop(), follow.run_forever(), chain_follow.run_forever(),
-                         fastfeed.run_forever(), hf.run_forever())
+                         fastfeed.run_forever(), hf.run_forever(), volfeed.run_forever())
 
 
 async def _tick_loop() -> None:
