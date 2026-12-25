@@ -1,15 +1,16 @@
 """
 Конфигурация бота стратегий. Все настройки — из переменных окружения; ключи не хардкодим.
 
-Бот торгует стратегии на рынках Up/Down Polymarket (разобраны по кошелькам из сканера и проверены на архиве
-20.10–12.12):
-  🛡 Сейф 5m         — лидер по формуле Polymarket, когда запас до переворота огромный (Z по времени до конца);
-  ⚡ Импульс 5m      — сильный ход цены при ещё дешёвой ведущей стороне (0.55–0.72) — покупаем её;
-  🔒 Замок 5m        — за 15–6 с до конца исход почти заперт средней ценой (формула Polymarket) — лидер по ≤0.98;
-  👣 След 5m/15m     — сделка «почерка» кошелька hanbaoji888 в потоке рынка — та же сторона по ≤0.99;
-  🎯 Недооценка ETH  — за 30–6 с до конца лидер ETH стоит 0.71–0.95, а по архиву выигрывает чаще (тест);
-  🏃 Погоня ETH      — за 90–30 с прогноз ETH пересёк ±0.053% от страйка, рынок дешевле обычного (тест).
-↩️ Откат 5m и 🕓 Фаворит 4h убраны (12.12): старые их ставки остаются в истории и файлах.
+Бот торгует на рынках Up/Down 5m Polymarket по BTC и ETH (v3.3.16: остальные монеты убраны):
+  🛡 Сейф            — лидер по формуле Polymarket, когда запас до переворота огромный (Z по времени до конца);
+  ⚡ Импульс         — сильный ход цены при ещё дешёвой ведущей стороне (0.55–0.72) и запасе ≥1;
+  ⛓ След-блокчейн   — повтор покупок кошелька hanbaoji888, увиденных в блокчейне Polygon;
+  ⛓ Разгон          — те же входы, но со своим банком: весь банк в ставку, до цели или до проигрыша;
+  🏃 Погоня, 2, 3, 4 — цена пересекла порог, а рынок ещё не догнал;
+  🧮 Запас, Запас-2  — последние 45 с, лидер 0.95–0.99 при большом запасе; ➕ докупка, 🛑 стоп;
+  🪂 Просадка        — последняя минута, запас есть, а лидер подешевел.
+Убраны: ↩️ Откат и 🕓 Фаворит 4h (12.12), 🔒 Замок, 👣 След и 🎯 Недооценка ETH (25.12) — их старые ставки остаются в истории
+и файлах.
 Всё ниже — только стартовые значения: дальше настройки меняются кнопками в Telegram и хранятся в базе.
 """
 import os
@@ -17,6 +18,8 @@ from dataclasses import dataclass, field
 from dotenv import load_dotenv
 
 load_dotenv()
+
+VERSION = "3.3.16"
 
 
 def _get_bool(name: str, default: bool) -> bool:
@@ -36,15 +39,19 @@ def _get_int(name: str, default: int) -> int:
     return int(val) if val else default
 
 
+COINS = ("btc", "eth")
+
+
 def _coins(raw: str) -> list:
-    return [a.strip().lower() for a in (raw or "").split(",") if a.strip()]
+    """Монеты бота — только BTC и ETH (v3.3.16): остальное из старой переменной ASSETS не берём, пусто — обе."""
+    want = {a.strip().lower() for a in (raw or "").split(",")}
+    return [a for a in COINS if a in want] or list(COINS)
 
 
 @dataclass
 class Settings:
-    # --- Монеты: окна 5m пишутся по всем ASSETS (архив для подбора), ставки — по монетам стратегий ---
-    ASSETS: list = field(default_factory=lambda: _coins(os.getenv("ASSETS", "btc,eth,sol,xrp,bnb,doge,hype")))
-    ASSETS_4H: list = field(default_factory=lambda: _coins(os.getenv("ASSETS_4H", "btc,eth,sol,xrp")))
+    # --- Монеты: цены, стаканы и окна 5m; ставки — по монетам стратегий ---
+    ASSETS: list = field(default_factory=lambda: _coins(os.getenv("ASSETS", "btc,eth")))
 
     # --- Режим: true — только тест (реальных ордеров нет ни у одной стратегии); LIVE включается кнопкой ---
     DRY_RUN: bool = _get_bool("DRY_RUN", True)
@@ -56,7 +63,7 @@ class Settings:
     # --- ⚡ Импульс 5m ---
     IMP_ON: bool = _get_bool("IMP_ON", True)
     IMP_LIVE: bool = _get_bool("IMP_LIVE", False)
-    IMP_COINS: str = os.getenv("IMP_COINS", "btc,eth,bnb,hype")
+    IMP_COINS: str = os.getenv("IMP_COINS", "btc,eth")
     IMP_FROM_SEC: int = _get_int("IMP_FROM_SEC", 220)        # секунд до конца окна: с …
     IMP_TO_SEC: int = _get_int("IMP_TO_SEC", 60)             # … до
     IMP_MIN_PRICE: float = _get_float("IMP_MIN_PRICE", 0.55)
@@ -68,6 +75,10 @@ class Settings:
     IMP_MIN_ATR: float = _get_float("IMP_MIN_ATR", 1.5)       # отрыв от страйка, ATR
     IMP_MOM_PCT: float = _get_float("IMP_MOM_PCT", 0.03)      # ход за IMP_MOM_SEC в сторону ставки, %
     IMP_MOM_SEC: int = _get_int("IMP_MOM_SEC", 20)
+    # Фильтр запаса (v3.3.16, src/zapas.py): отрыв от страйка больше обычного хода цены за оставшееся время. Ставки бота
+    # 10–23.12: тест с запасом ≥1 — 46 выигрышей из 50 (+35% на ставку), меньше — 107 ставок, около нуля; реальные с
+    # запасом меньше 1 — 38 ставок, −$32. 0 — без фильтра.
+    IMP_Z: float = _get_float("IMP_Z", 1.0)
     IMP_STAKE_USDC: float = _get_float("IMP_STAKE_USDC", 5.0)
     IMP_STAKE_PCT: float = _get_float("IMP_STAKE_PCT", 0.0)   # > 0 — ставка в % банка
     # v3.3.6 — ⚡ покупает быстрее. Разбор реальных 15–17.12: из 42 попыток исполнилось 14; до 0.70 — 2 из 17, остальные
@@ -81,93 +92,25 @@ class Settings:
     IMP_PRESIGN_LEAD_SEC: int = _get_int("IMP_PRESIGN_LEAD_SEC", 10)   # подписать за столько с до участка входа
     IMP_WARM_EVERY_SEC: int = _get_int("IMP_WARM_EVERY_SEC", 20)       # на участке — держать соединение с биржей тёплым
 
-    # --- 🔒 Замок 5m (как кошелёк hanbaoji888): последние секунды окна, исход уже почти «заперт» средней ценой ---
-    # Polymarket решает 5m так: средняя Chainlink за последние 60 с окна против средней за 60 с до старта. За
-    # LOCK_FROM_SEC–LOCK_TO_SEC до конца бот считает это сам (большая часть средней уже набрана) и покупает лидера,
-    # если его ask LOCK_MIN_PRICE–LOCK_MAX_PRICE. Это гонка скорости: ордера подписываем заранее, в момент сигнала —
-    # только отправка.
-    LOCK_ON: bool = _get_bool("LOCK_ON", True)
-    LOCK_LIVE: bool = _get_bool("LOCK_LIVE", False)
-    LOCK_COINS: str = os.getenv("LOCK_COINS", "btc")       # ETH с чистыми ценами архива: 373 ставки, 12 проигрышей, −0.1%
-    LOCK_FROM_SEC: int = _get_int("LOCK_FROM_SEC", 15)        # секунд до конца окна: с …
-    LOCK_TO_SEC: int = _get_int("LOCK_TO_SEC", 6)             # … до
-    LOCK_MIN_PRICE: float = _get_float("LOCK_MIN_PRICE", 0.95)
-    LOCK_MAX_PRICE: float = _get_float("LOCK_MAX_PRICE", 0.98)  # он же потолок ордера; 0.99 — «крошки», исчезают за доли с
-    LOCK_MIN_GAP_PCT: float = _get_float("LOCK_MIN_GAP_PCT", 0.0)  # прогноз итога дальше от страйка хотя бы на, %
-    LOCK_STAKE_USDC: float = _get_float("LOCK_STAKE_USDC", 5.0)    # меньше 5 акций биржа не берёт → не меньше ~$5
-    LOCK_STAKE_PCT: float = _get_float("LOCK_STAKE_PCT", 0.0)
-    LOCK_MAX_TRIES: int = _get_int("LOCK_MAX_TRIES", 3)       # попыток купить за окно (не исполнилось — снова)
+    # --- Быстрые входы (общее для 🛡, ⚡, 🏃, 🧮, 🪂; имена LOCK_* остались от убранного 🔒 Замка) ---
     LOCK_PRESIGN: bool = _get_bool("LOCK_PRESIGN", True)      # подписывать ордера заранее
-    LOCK_PRESIGN_LEAD_SEC: int = _get_int("LOCK_PRESIGN_LEAD_SEC", 10)  # за столько с до участка входа (ордер свежий)
-    LOCK_WARM_SEC: int = _get_int("LOCK_WARM_SEC", 4)         # «разогреть» соединение с биржей за столько с (0 — нет)
-    LOCK_POLL_MS: int = _get_int("LOCK_POLL_MS", 50)          # опрос на участке входа (плюс сразу по каждому изменению стакана)
-    LOCK_CL_MAX_AGE_SEC: float = _get_float("LOCK_CL_MAX_AGE_SEC", 3.0)   # цена Chainlink не старше
-    LOCK_BOOK_MAX_AGE_MS: int = _get_int("LOCK_BOOK_MAX_AGE_MS", 30000)   # стакан без обновлений не дольше (как у других)
+    LOCK_WARM_SEC: int = _get_int("LOCK_WARM_SEC", 4)         # «разогреть» соединение с биржей за столько с до участка входа
+    LOCK_POLL_MS: int = _get_int("LOCK_POLL_MS", 50)          # опрос на участке 🛡 (плюс сразу по каждому изменению стакана)
+    LOCK_CL_MAX_AGE_SEC: float = _get_float("LOCK_CL_MAX_AGE_SEC", 3.0)   # цена, по которой считается исход, не старше
+    LOCK_BOOK_MAX_AGE_MS: int = _get_int("LOCK_BOOK_MAX_AGE_MS", 30000)   # стакан без обновлений не дольше
 
-    # --- 👣 След (кошелёк hanbaoji888): сделки «его почерка» в потоке рынка → та же сторона ---
-    FOLLOW_ON: bool = _get_bool("FOLLOW_ON", True)
-    FOLLOW_LIVE: bool = _get_bool("FOLLOW_LIVE", False)
-    FOLLOW_COINS: str = os.getenv("FOLLOW_COINS", "btc")
-    FOLLOW_TF: str = os.getenv("FOLLOW_TF", "5m,15m")
-    FOLLOW_FROM_SEC: int = _get_int("FOLLOW_FROM_SEC", 62)      # секунд до конца окна: с …
-    FOLLOW_TO_SEC: int = _get_int("FOLLOW_TO_SEC", 5)          # … до
-    FOLLOW_MIN_PRICE: float = _get_float("FOLLOW_MIN_PRICE", 0.95)
-    FOLLOW_MAX_PRICE: float = _get_float("FOLLOW_MAX_PRICE", 0.99)
-    # v3.3: запасной список — только его размеры. 50/75 он не ставит: разбор 15.12 — 370 из 453 сигналов были чужими
-    # сделками по 50 акций / на $50, а 5 раз он сам стоял против нас (все 5 — проигрыши, −$189)
-    FOLLOW_SIZES: str = os.getenv("FOLLOW_SIZES", "80,81,120")   # акций или $ (80 акций / на $80) — запасной список
-    FOLLOW_AUTO: bool = _get_bool("FOLLOW_AUTO", True)          # размеры — сами из его последних сделок
-    FOLLOW_LEARN_LAST: int = _get_int("FOLLOW_LEARN_LAST", 60)  # по скольким его последним сделкам
-    FOLLOW_LEARN_HOURS: int = _get_int("FOLLOW_LEARN_HOURS", 48)  # … и не старше
-    FOLLOW_LEARN_MIN_COUNT: int = _get_int("FOLLOW_LEARN_MIN_COUNT", 3)  # размер считаем его, если встретился ≥ раз
-    FOLLOW_LEARN_MIN_TRADES: int = _get_int("FOLLOW_LEARN_MIN_TRADES", 8)  # меньше сделок — запасной список
-    FOLLOW_LEARN_MIN_SIZE: int = _get_int("FOLLOW_LEARN_MIN_SIZE", 20)  # мелочь (5, 10) за почерк не берём
-    FOLLOW_SIZE_TOL: float = _get_float("FOLLOW_SIZE_TOL", 0.25)
-    FOLLOW_NEED_LEADER: bool = _get_bool("FOLLOW_NEED_LEADER", True)  # сторона = лидер по формуле Polymarket
-    FOLLOW_STAKE_USDC: float = _get_float("FOLLOW_STAKE_USDC", 5.0)
-    FOLLOW_STAKE_PCT: float = _get_float("FOLLOW_STAKE_PCT", 0.0)
+    # --- Кошелёк hanbaoji888 (общее для ⛓ и ⛓ Разгона, src/wallet.py) ---
     FOLLOW_WALLET: str = os.getenv("FOLLOW_WALLET", "0xb41f5e590f7b80e1a1bb034016fe88a2e7c527fa")
-    FOLLOW_POLL_SEC: int = _get_int("FOLLOW_POLL_SEC", 10)      # история его сделок (data-api) — раз в
-    FOLLOW_CONFIRM_WAIT_SEC: int = _get_int("FOLLOW_CONFIRM_WAIT_SEC", 600)  # не нашлось в истории за — «не он»
-    # 🛡 Защита 👣 (разбор 11.12: оба проигрыша — входы за ~60 с, до начала 60-секундной средней; стоп «на половине» хуже)
-    # 🪜 Частями: сигнал за ≥FOLLOW_SPLIT_FROM_SEC с до конца — сразу FOLLOW_SPLIT_FIRST_PCT % ставки, остаток через
-    # FOLLOW_SPLIT_WAIT_SEC с, если цена ещё в коридоре 👣 и лидер по формуле тот же
-    FOLLOW_SPLIT: bool = _get_bool("FOLLOW_SPLIT", True)
-    FOLLOW_SPLIT_FROM_SEC: int = _get_int("FOLLOW_SPLIT_FROM_SEC", 50)   # v2.8: было 55 — проигрыш 11.12 пришёл за 54.99 с
-    # v2.9: было 25%. Сразу — только «разведка» в 5 акций (~$5): первая часть за ≥50 с сама по себе в минусе (архив
-    # 20.10–09.12: каждые +5% доли сразу — хуже в обеих половинах), весь доход — в остатке после проверки через 10 с.
-    # 263 живых сигнала 10–12.12 при $80: 25% → +$175, «разведка» → +$205; вместе с ⏭ пропуском: +$225, минусы
-    # −$25 вместо −$180, худшая ставка −$5 вместо −$80
-    FOLLOW_SPLIT_FIRST_PCT: float = _get_float("FOLLOW_SPLIT_FIRST_PCT", 5.0)
-    FOLLOW_SPLIT_WAIT_SEC: float = _get_float("FOLLOW_SPLIT_WAIT_SEC", 10.0)  # развороты — через 2–7 с, 6 с уже мало
-    # ⏭ Пропуск (v2.9): первый сигнал в окне пришёл за FOLLOW_SKIP_TO_SEC…FOLLOW_SKIP_FROM_SEC с до конца — окно не
-    # ставим вовсе. Поздно делить (остаток попал бы в последние секунды), рано для «замка»: архив 20.10–09.12 —
-    # 871 такой вход, −1.1% (5m) и −2.0% (15m) на ставку, в минусе обе половины периода и с задержкой 2 с; повторный
-    # вход в том же окне ближе к концу — тоже минус (−1.2%). Проигрыш 12.12 05:14 (−$79.5) — сигнал за 32.8 с.
-    # 0 и 0 — выключено
-    FOLLOW_SKIP_FROM_SEC: int = _get_int("FOLLOW_SKIP_FROM_SEC", 35)
+    FOLLOW_POLL_SEC: int = _get_int("FOLLOW_POLL_SEC", 60)      # история его сделок (для 🧾 сверки, опаздывает на ~3 мин) — раз в
+    FOLLOW_SKIP_FROM_SEC: int = _get_int("FOLLOW_SKIP_FROM_SEC", 35)      # ⏭ участок пропуска окна (FOLLOWC_SKIP)
     FOLLOW_SKIP_TO_SEC: int = _get_int("FOLLOW_SKIP_TO_SEC", 20)
-    # 🛡 Хедж: запас прогноза итоговой средней по быстрым ценам бирж < FOLLOW_HEDGE_Z σ оставшегося разброса, а другая
-    # сторона ещё ≤ FOLLOW_HEDGE_MAX_PRICE — купить её на столько же акций (проигрыш → ~0, ложная тревога ≤5¢ на акцию).
-    # v2.8: по умолчанию выключен (off): прогон кода по 171 сигналу — с хеджем итог хуже при любых настройках; test —
-    # только в тест-ставках, on — и в реальных
-    FOLLOW_HEDGE: str = os.getenv("FOLLOW_HEDGE", "off")
-    FOLLOW_HEDGE_Z: float = _get_float("FOLLOW_HEDGE_Z", 1.25)
-    FOLLOW_HEDGE_MAX_PRICE: float = _get_float("FOLLOW_HEDGE_MAX_PRICE", 0.05)
-    FOLLOW_HEDGE_TO_SEC: float = _get_float("FOLLOW_HEDGE_TO_SEC", 3.0)      # в последние секунды не хеджируем
-    FOLLOW_BASIS_SEC: float = _get_float("FOLLOW_BASIS_SEC", 15.0)          # разрыв биржа − Chainlink: среднее за
-    FOLLOW_WATCH_MS: int = _get_int("FOLLOW_WATCH_MS", 200)                 # как часто смотреть открытые ставки 👣
-    # ⚡ Скорость 👣 (v2.8): реальные ордера шли 485 мс в медиане, 11% — дольше секунды, и чем дольше, тем дороже покупка
-    # (до +0.9¢ на акцию). Готовые (предподписанные) ордера, как у 🔒 (~280 мс), и «тёплое» соединение с биржей.
-    FOLLOW_PRESIGN: bool = _get_bool("FOLLOW_PRESIGN", True)
-    FOLLOW_PRESIGN_LEAD_SEC: int = _get_int("FOLLOW_PRESIGN_LEAD_SEC", 10)   # подписать за столько с до участка сигналов
-    FOLLOW_WARM_EVERY_SEC: int = _get_int("FOLLOW_WARM_EVERY_SEC", 20)      # на участке — лёгкий запрос раз в N с (0 — нет)
+    FOLLOW_PRESIGN: bool = _get_bool("FOLLOW_PRESIGN", True)    # готовые (подписанные заранее) ордера ⛓
 
     # --- ⛓ След-блокчейн (v3.3): те же входы кошелька, но узнаём о них из блокчейна Polygon, а не по «почерку» ---
     # Его сделка — событие OrderFilled биржи Polymarket (maker = его кошелёк). Разбор 15.12: время его сделки в истории
     # (блок) отстаёт от потока биржи на 0.6 с в медиане (95% — до 1.5 с), а публичная история — на ~3 мин. Подписка на
     # события кошелька по WebSocket узла Polygon: публичный узел без ключа по умолчанию; надёжнее — свой (Alchemy и т. п.):
-    # POLYGON_WS_URL=wss://polygon-mainnet.g.alchemy.com/v2/<ключ>. Тест и реальные ставки — отдельно от 👣.
+    # POLYGON_WS_URL=wss://polygon-mainnet.g.alchemy.com/v2/<ключ>.
     FOLLOWC_ON: bool = _get_bool("FOLLOWC_ON", True)
     FOLLOWC_LIVE: bool = _get_bool("FOLLOWC_LIVE", False)
     FOLLOWC_COINS: str = os.getenv("FOLLOWC_COINS", "btc")
@@ -176,13 +119,22 @@ class Settings:
     FOLLOWC_MIN_PRICE: float = _get_float("FOLLOWC_MIN_PRICE", 0.95)
     FOLLOWC_MAX_PRICE: float = _get_float("FOLLOWC_MAX_PRICE", 0.98)   # он же потолок нашего ордера
     FOLLOWC_NEED_LEADER: bool = _get_bool("FOLLOWC_NEED_LEADER", True)
-    # ⏭ Пропуск окна, если его первая покупка за 20–35 с до конца (участок — как у 👣). У ⛓ по умолчанию выключен: правило
+    # ⏭ Пропуск окна, если его первая покупка за 20–35 с до конца (FOLLOWC_SKIP). По умолчанию выключен: правило
     # выведено на архиве по замене его сделок («первое касание ask лидера 0.95–0.99»), а по его настоящим сделкам
     # 09–15.12 (BTC 5m, первая покупка в участке ⛓ по 0.95–0.98) за 20–35 с — 38 окон, 0 проигрышей, +2.5% на ставку
     # (35–45 с: 21 окно, +2.8%; 5–20 с: 29 окон, +2.5%).
     FOLLOWC_SKIP: bool = _get_bool("FOLLOWC_SKIP", False)
     FOLLOWC_STAKE_USDC: float = _get_float("FOLLOWC_STAKE_USDC", 5.0)
     FOLLOWC_STAKE_PCT: float = _get_float("FOLLOWC_STAKE_PCT", 0.0)
+    # --- ⛓ Разгон (v3.3.16, src/roll.py): те же входы, что у ⛓, но со своим банком: ROLL_PCT % банка в каждую ставку, до цели
+    # или до проигрыша. Потолок 0.98 (у ⛓ бывает 0.99): реальные ⛓ 15–24.12 с ask ≤0.98 — 43 ставки, +4% каждая, на 0.99 —
+    # ещё 51, но по +1%. Проигрышей у входов ⛓: 28.11–20.12 — 1 на 300 окон, у бота 15–24.12 — 0 на 94.
+    ROLL_ON: bool = _get_bool("ROLL_ON", True)
+    ROLL_LIVE: bool = _get_bool("ROLL_LIVE", False)
+    ROLL_BANK_USDC: float = _get_float("ROLL_BANK_USDC", 25.0)     # банк нового забега
+    ROLL_PCT: float = _get_float("ROLL_PCT", 100.0)
+    ROLL_GOAL_USDC: float = _get_float("ROLL_GOAL_USDC", 100.0)    # дошёл — реальные ставки останавливаются; 0 — без цели
+    ROLL_MAX_PRICE: float = _get_float("ROLL_MAX_PRICE", 0.98)
     POLYGON_WS_URL: str = os.getenv("POLYGON_WS_URL", "wss://polygon-bor-rpc.publicnode.com")
     # HTTP-адрес того же узла — для проверки при подключении и сверки (квитанции сделок). Пусто — из POLYGON_WS_URL
     # (wss:// → https://, путь с ключом тот же).
@@ -250,25 +202,9 @@ class Settings:
     SAFE_STAKE_PCT: float = _get_float("SAFE_STAKE_PCT", 0.0)
     SAFE_MAX_ORDERS: int = _get_int("SAFE_MAX_ORDERS", 3)      # ордеров за окно: не исполнилось или исполнилось частично —
                                                                # снова, когда условие опять выполнено (до конца участка)
-    SAFE_PRESIGN: bool = _get_bool("SAFE_PRESIGN", True)       # подписывать ордера заранее (как у 🔒)
+    SAFE_PRESIGN: bool = _get_bool("SAFE_PRESIGN", True)       # подписывать ордера заранее
     SAFE_PRESIGN_LEAD_SEC: int = _get_int("SAFE_PRESIGN_LEAD_SEC", 10)
     SAFE_WARM_EVERY_SEC: int = _get_int("SAFE_WARM_EVERY_SEC", 20)  # на участке — держать соединение с биржей тёплым
-
-    # --- 🎯 Недооценка ETH 5m (разбор 13.12, только тест) ---
-    # За ETHV_FROM_SEC–ETHV_TO_SEC до конца лидер ETH (по формуле Polymarket) стоит ETHV_MIN–ETHV_MAX_PRICE, а по
-    # архиву при таком запасе Z и времени до конца он выигрывает чаще, чем стоит, на ≥ ETHV_EDGE. Таблица «как часто
-    # лидер реально выигрывал» — src/eth_tables.py (весь архив ETH 20.10–12.12). Архив, проверка вне выборки: ~15
-    # ставок в день, выигрыш 86% при цене 0.83, +3.2% на ставку; вход на 2 с позже — +2.4%, на 4 с — ноль. На других
-    # монетах то же правило около нуля или в минусе — поэтому только ETH.
-    ETHV_ON: bool = _get_bool("ETHV_ON", True)
-    ETHV_LIVE: bool = _get_bool("ETHV_LIVE", False)
-    ETHV_FROM_SEC: int = _get_int("ETHV_FROM_SEC", 30)
-    ETHV_TO_SEC: int = _get_int("ETHV_TO_SEC", 6)
-    ETHV_MIN_PRICE: float = _get_float("ETHV_MIN_PRICE", 0.71)   # ровно 0.70 в разбор не входило (на архиве хуже)
-    ETHV_MAX_PRICE: float = _get_float("ETHV_MAX_PRICE", 0.95)
-    ETHV_EDGE: float = _get_float("ETHV_EDGE", 0.05)
-    ETHV_STAKE_USDC: float = _get_float("ETHV_STAKE_USDC", 5.0)
-    ETHV_STAKE_PCT: float = _get_float("ETHV_STAKE_PCT", 0.0)
 
     # --- 🏃 Погоня ETH 5m (идея открытого бота doge-8 «Prob Chase», только тест) ---
     # За ETHC_FROM_SEC–ETHC_TO_SEC до конца прогноз итоговой средней ETH пересёк ±ETHC_CROSS_PCT % от страйка, а
@@ -394,13 +330,10 @@ class Settings:
     # --- 🔎 Поиск чужих ботов на GitHub (кнопка в «📤 Файлы»). Токен — classic, без галочек; можно и прислать боту ---
     GITHUB_TOKEN: str = os.getenv("GITHUB_TOKEN", "")
 
-    # --- 🔁 Запись (архив для разбора): путь 5m всех монет, стакан следующего окна до открытия, путь 4h ---
+    # --- 🔁 Путь окон 5m BTC и ETH (для разбора) ---
     REC_FROM_SEC: int = _get_int("REC_FROM_SEC", 270)
     REC_TO_SEC: int = _get_int("REC_TO_SEC", 5)
     REC_STEP_SEC: float = _get_float("REC_STEP_SEC", 2.0)
-    REC_PRE_SEC: int = _get_int("REC_PRE_SEC", 250)            # стакан следующего окна — за столько с до открытия
-    REC4H_FROM_SEC: int = _get_int("REC4H_FROM_SEC", 2700)     # путь 4h — за 45 мин до конца
-    REC4H_STEP_SEC: float = _get_float("REC4H_STEP_SEC", 10.0)
     REC_KEEP_DAYS: int = _get_int("REC_KEEP_DAYS", 21)
 
     # --- ATR: Wilder по 1-минутным свечам Binance ---
@@ -439,7 +372,7 @@ class Settings:
     # не исполняются, тест покупает по старым ценам (⚡ и 🏃 с 14.12 на архиве — +40% на ставку против +12–19% до 13.12).
     # Рынки 5m этих монет — каждый своим сокетом (остальное — общим): «монета:рынок» через запятую, пусто — один сокет.
     BOOK_WS_LANES: str = os.getenv("BOOK_WS_LANES", "btc:5m,eth:5m")
-    # Не входить (ни тест, ни реал) ⚡ 🎯 🏃 🔒 🛡, если стакан отстаёт от биржи больше чем на столько мс (0 — не проверять)
+    # Не входить (ни тест, ни реал) ⚡ 🏃 🛡 🧮 🪂, если стакан отстаёт от биржи больше чем на столько мс (0 — не проверять)
     BOOK_MAX_LAG_MS: int = _get_int("BOOK_MAX_LAG_MS", 1000)
     # Лента сокета опаздывает больше BOOK_LAG_RECONNECT_MS дольше BOOK_LAG_RECONNECT_SEC — переподключиться (очередь у
     # биржи сбрасывается; без этого опоздание копилось до ~20 с). 0 — не переподключать.
@@ -449,7 +382,7 @@ class Settings:
     # не исполнился при цене биржи 0.82–0.95). Порядок ленты — по номерам epoch/seq (NEX, с 14.12) всегда; дальше:
     # после каждого сообщения сверять лучшие цены с best_bid/best_ask биржи, разошлись — пересобрать стакан токена
     BOOK_BEST_CHECK: bool = _get_bool("BOOK_BEST_CHECK", True)
-    # не входить ⚡ 🎯 🏃 🔒 🛡, если у стороны ask ниже bid или ask UP + ask DOWN < 0.99 (и пересобрать стакан)
+    # не входить ⚡ 🏃 🛡 🧮 🪂, если у стороны ask ниже bid или ask UP + ask DOWN < 0.99 (и пересобрать стакан)
     BOOK_PAIR_CHECK: bool = _get_bool("BOOK_PAIR_CHECK", True)
     # Комиссия тейкера на акцию: rate × p × (1 − p); BTC 5m/15m — своя ставка
     FEE_BTC_5M: float = _get_float("FEE_BTC_5M", 0.05)
