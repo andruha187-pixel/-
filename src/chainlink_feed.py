@@ -993,7 +993,7 @@ def price_lines(now: float | None = None) -> list[str]:
 
 
 def gap_note(coins) -> str:
-    """Для экранов 🔒/🛡: цену дают биржи — какой зазор нужен ("" — цена Chainlink)."""
+    """Для экрана 🛡: цену дают биржи — какой зазор нужен ("" — цена Chainlink)."""
     parts = [f"{a.upper()} {min_gap(a):g}%" for a in coins if min_gap(a) > 0]
     return ("💲 Цена бирж вместо Chainlink — вхожу только при зазоре от " + ", ".join(parts)
             + " (ближе к страйку сторону по биржам не различить)") if parts else ""

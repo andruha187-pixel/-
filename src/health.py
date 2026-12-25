@@ -106,6 +106,8 @@ def snapshot(now: float | None = None, keep: bool = True) -> list[dict]:
     rows = []
     for st in book_stream.lane_stats(int((now - FLUSH_SEC) * 1000), int(now * 1000)):
         name = st["lane"]
+        if name == book_stream.MAIN and not st["tokens"] and not st["connects"]:
+            continue                                     # v3.3.16: общий сокет не открывали — слушать на нём нечего
         cnt, prev = st.get("cnt") or {}, _mark.setdefault("cnt", {}).get(name, {})
         d = {k: v - prev.get(k, 0) for k, v in cnt.items()}
         _mark["cnt"][name] = dict(cnt)

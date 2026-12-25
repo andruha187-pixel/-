@@ -1,15 +1,14 @@
 """
-Окна рынков Up/Down: 5m (все монеты ASSETS) и 4h (ASSETS_4H).
+Окна рынков Up/Down 5m — BTC и ETH.
 
-5m. По каждой монете — текущее окно (страйк = цена Chainlink на старте, путь каждые REC_STEP_SEC секунд с
-REC_FROM_SEC до REC_TO_SEC до конца) и следующее: его рынок ищем сразу после старта текущего окна и подписываем
-стакан и пишем его ДО открытия (pre) — для архива: по нему видно, по какой цене реально можно было купить. Исход: ранний — сразу после конца окна (стакан последних секунд, иначе по
-формуле Polymarket: средняя Chainlink за последние 60 с окна против средней за 60 с до старта; нет точек — конец vs
-страйк), официальный (Gamma) — через 1.5 мин.
+По каждой монете — текущее окно (страйк = цена на старте, путь каждые REC_STEP_SEC секунд с REC_FROM_SEC до REC_TO_SEC до
+конца) и следующее: его рынок ищем сразу после старта текущего (Gamma не ответила — есть время повторить), а стакан
+подписываем за SUBSCRIBE_SEC до открытия — к старту он уже живой. Исход: ранний — сразу после конца окна (стакан последних
+секунд, иначе по формуле Polymarket: средняя Chainlink за последние 60 с окна против средней за 60 с до старта; нет точек —
+конец vs страйк), официальный (Gamma) — через 1.5 мин.
 
-4h. Окна начинаются в часы по Нью-Йорку, кратные 4 (00, 04, … ET). Страйк — цена Chainlink на старте (бот должен
-застать начало окна; после рестарта — из окна 5m с тем же стартом в базе). Путь — каждые REC4H_STEP_SEC секунд за
-последние REC4H_FROM_SEC секунд. Исход — официальный (Gamma).
+v3.3.16: окна 4h, 15m и запись стакана до открытия убраны (раньше стакан следующего окна слушали все 5 минут) — ими не
+пользовалась ни одна стратегия, а биржа присылала по ним сообщения круглые сутки.
 """
 from __future__ import annotations
 import asyncio
@@ -18,8 +17,6 @@ import logging
 import time
 from collections import defaultdict
 from dataclasses import dataclass, field
-from datetime import datetime
-from zoneinfo import ZoneInfo
 
 from config import settings
 from src import atr_feed, book_stream, chainlink_feed, exch_feed, market_discovery, storage
@@ -27,11 +24,10 @@ from src import atr_feed, book_stream, chainlink_feed, exch_feed, market_discove
 log = logging.getLogger("windows")
 
 STEP = 300
-STEP4 = 4 * 3600
-LABEL, LABEL4 = "5m", "4h"
-ET = ZoneInfo("America/New_York")
+LABEL = "5m"
 PREFETCH_SEC = 295            # рынок следующего окна ищем сразу после старта текущего…
 PREFETCH_RETRY_SEC = 10       # …и снова каждые 10 с, если его ещё нет
+SUBSCRIBE_SEC = 45            # стакан следующего окна подписываем за столько с до открытия
 DISCOVERY_RETRY_SEC = 5
 LATE_RETRY_SEC = 30
 BOOK_WINDOW_SEC = 12.0        # исход по стакану: читаем в последние 12 с…
@@ -58,18 +54,16 @@ class Win:
     tf: str = LABEL
     strike: float | None = None
     path: list = field(default_factory=list)
-    pre: list = field(default_factory=list)          # стакан до открытия (только 5m)
     last_rec_t: float = 1e9
-    last_pre_t: float = 1e9
     book_res: str | None = None
     book_res_t: float = 0.0
     early_set: bool = False
+    watched: bool = False                            # стакан подписан
     last_flush: float = 0.0
 
 
 _cur: dict[str, Win] = {}
 _next: dict[str, Win] = {}
-_cur4: dict[str, Win] = {}
 _pending: list[Win] = []
 _outcomes: dict[tuple[str, int], str] = {}           # (монета, старт 5m) -> ранний/официальный исход
 _prefetch_at: dict[tuple[str, int], float] = {}
@@ -80,11 +74,11 @@ _last_start: dict[str, int] = {}
 _fails: dict[str, int] = defaultdict(int)
 _skip_until: dict[str, float] = {}
 _supported: set = set()
-stats = {"windows": 0, "striked": 0, "early": 0, "official": 0, "official4": 0, "errors": 0, "last_error": ""}
+stats = {"windows": 0, "striked": 0, "early": 0, "official": 0, "errors": 0, "last_error": ""}
 
 
 def reset() -> None:
-    for d in (_cur, _next, _cur4, _outcomes, _prefetch_at, _retry_at, _last_start, _fails, _skip_until):
+    for d in (_cur, _next, _outcomes, _prefetch_at, _retry_at, _last_start, _fails, _skip_until):
         d.clear()
     _pending.clear()
     _busy.clear()
@@ -97,18 +91,6 @@ def reset() -> None:
 
 def start5(now: float) -> int:
     return int(now // STEP) * STEP
-
-
-def start4(now: float) -> int:
-    """Старт текущего 4h-окна: последний час по Нью-Йорку, кратный 4 (с учётом перехода на летнее время)."""
-    t = datetime.fromtimestamp(now, ET)
-    s = t.replace(hour=t.hour - t.hour % 4, minute=0, second=0, microsecond=0)
-    return int(s.timestamp())
-
-
-def end4(start: int) -> int:
-    """Конец 4h-окна: старт + 4 часа (как у рынков в отчёте сканера: конец − старт = 14400 с)."""
-    return int(start) + STEP4
 
 
 def slug_for(asset: str, start: int, label: str = LABEL) -> str:
@@ -147,19 +129,6 @@ def current(asset: str, now: float | None = None) -> Win | None:
     return w if w is not None and w.start == start5(now) else None
 
 
-def upcoming(asset: str, now: float | None = None) -> Win | None:
-    """Следующее окно 5m (рынок найден заранее, стакан подписан)."""
-    now = time.time() if now is None else now
-    w = _next.get(asset)
-    return w if w is not None and w.start == start5(now) + STEP else None
-
-
-def current4(asset: str, now: float | None = None) -> Win | None:
-    now = time.time() if now is None else now
-    w = _cur4.get(asset)
-    return w if w is not None and w.start == start4(now) else None
-
-
 def outcome(asset: str, start: int) -> str | None:
     """Исход окна 5m: ранний (сразу после конца) или официальный; None — ещё не знаем."""
     o = _outcomes.get((asset, start))
@@ -192,17 +161,23 @@ async def _fetch(asset: str, start: int, label: str, end: int) -> Win | None:
     if not toks:
         return None
     up, down = toks
-    if settings.USE_LIVE_BOOK_STREAM:
-        book_stream.subscribe([up, down], watch_after_ms=int(start * 1000) if start > time.time() else None,
-                              lane=f"{asset}:{label}")      # v3.3.10: BTC/ETH 5m — свой сокет (BOOK_WS_LANES)
     return Win(asset, start, end, slug_for(asset, start, label), up, down, tf=label)
 
 
+def _watch(w: Win) -> None:
+    """Подписать стакан окна (один раз). v3.3.10: BTC/ETH 5m — свой сокет (BOOK_WS_LANES)."""
+    if w.watched or not settings.USE_LIVE_BOOK_STREAM:
+        return
+    w.watched = True
+    book_stream.subscribe([w.up, w.down], watch_after_ms=int(w.start * 1000) if w.start > time.time() else None,
+                          lane=f"{w.asset}:{w.tf}")
+
+
 def _release(w: Win | None) -> None:
-    if w is None or not settings.USE_LIVE_BOOK_STREAM:
+    if w is None or not w.watched:
         return
     busy = set()
-    for d in (_cur, _next, _cur4):
+    for d in (_cur, _next):
         o = d.get(w.asset)
         if o is not None and o is not w:
             busy |= {o.up, o.down}
@@ -258,9 +233,8 @@ def _prefetch(asset: str, start: int, now: float) -> None:
 
 
 def _activate(w: Win) -> None:
+    _watch(w)
     storage.window_upsert(w.asset, w.start, slug=w.slug)
-    if w.pre:
-        storage.window_upsert(w.asset, w.start, pre=json.dumps(w.pre, separators=(",", ":")))
     _cur[w.asset] = w
     _supported.add(w.asset)
     _fails[w.asset] = 0
@@ -268,10 +242,7 @@ def _activate(w: Win) -> None:
 
 
 def _flush(w: Win) -> None:
-    if w.tf == LABEL:
-        storage.window_upsert(w.asset, w.start, slug=w.slug, path=json.dumps(w.path, separators=(",", ":")))
-    else:
-        storage.w4_upsert(w.asset, w.start, slug=w.slug, path=json.dumps(w.path, separators=(",", ":")))
+    storage.window_upsert(w.asset, w.start, slug=w.slug, path=json.dumps(w.path, separators=(",", ":")))
 
 
 def _strike(w: Win, now: float) -> None:
@@ -280,45 +251,34 @@ def _strike(w: Win, now: float) -> None:
     s = chainlink_feed.price_after(w.asset, w.start)
     if s is None and now >= w.start + STRIKE_WAIT_SEC:
         s = chainlink_feed.price_at(w.asset, w.start)
-    if s is None and w.tf == LABEL4:
-        # бот не застал начало 4h-окна: страйк — из окна 5m с тем же стартом (если бот тогда работал)
-        row = storage.window_get(w.asset, w.start)
-        s = row["strike"] if row and row["strike"] else None
     if s is None:
         return
     w.strike = float(s)
-    if w.tf == LABEL:
-        stats["striked"] += 1
-        storage.window_upsert(w.asset, w.start, strike=_num(s))
-    else:
-        storage.w4_upsert(w.asset, w.start, strike=_num(s))
+    stats["striked"] += 1
+    storage.window_upsert(w.asset, w.start, strike=_num(s))
 
 
 def on_price_rebuild(asset: str) -> None:
     """v3.3.13: историю цен монеты переписали (Chainlink ↔ биржи или новый масштаб бирж) — страйк текущих окон берём из
     новой, а уже записанный путь переводим в тот же масштаб: отрыв от страйка всегда в одних единицах."""
-    for d in (_cur, _cur4):
-        w = d.get(asset)
-        if w is None or w.strike is None or exch_feed.keeps_strike(asset, w.start):
-            continue
-        s = chainlink_feed.price_after(asset, w.start)
-        if s is None:
-            s = chainlink_feed.price_at(asset, w.start)
-        if s is None:                   # начала окна в новой истории нет
-            if w.tf == LABEL and not exch_feed.anchored(asset):
-                w.strike = None         # и прежний страйк не в единицах Chainlink — ⚡ в это окно не войдёт
-            continue
-        s, k = float(s), float(s) / float(w.strike)
-        if k == 1.0:
-            continue
-        w.strike = s
-        for row in w.path:
-            if len(row) > 3 and row[3] is not None:
-                row[3] = _num(row[3] * k)
-        if w.tf == LABEL:
-            storage.window_upsert(asset, w.start, strike=_num(s))
-        else:
-            storage.w4_upsert(asset, w.start, strike=_num(s))
+    w = _cur.get(asset)
+    if w is None or w.strike is None or exch_feed.keeps_strike(asset, w.start):
+        return
+    s = chainlink_feed.price_after(asset, w.start)
+    if s is None:
+        s = chainlink_feed.price_at(asset, w.start)
+    if s is None:                       # начала окна в новой истории нет
+        if not exch_feed.anchored(asset):
+            w.strike = None             # и прежний страйк не в единицах Chainlink — ⚡ в это окно не войдёт
+        return
+    s, k = float(s), float(s) / float(w.strike)
+    if k == 1.0:
+        return
+    w.strike = s
+    for row in w.path:
+        if len(row) > 3 and row[3] is not None:
+            row[3] = _num(row[3] * k)
+    storage.window_upsert(asset, w.start, strike=_num(s))
 
 
 def on_official(asset: str, start: int, strike: float) -> None:
@@ -365,18 +325,6 @@ def _sample(w: Win, now: float) -> None:
     if now - w.last_flush >= FLUSH_EVERY_SEC:
         w.last_flush = now
         _flush(w)
-
-
-def _sample_pre(w: Win, now: float) -> None:
-    """Стакан следующего окна до открытия: [секунд до открытия, ask UP, ask DOWN, bid UP, bid DOWN, объём ask UP,
-    объём ask DOWN] каждые REC_STEP_SEC секунд за REC_PRE_SEC секунд до открытия."""
-    s_left = w.start - now
-    step = max(0.5, float(settings.REC_STEP_SEC))
-    if 0 < s_left <= settings.REC_PRE_SEC and w.last_pre_t - s_left >= step - 0.5:
-        bu, _bus, ua, uas = book_stream.top_of_book(w.up)
-        bd, _bds, da, das = book_stream.top_of_book(w.down)
-        w.pre.append([round(s_left, 1), ua, da, bu, bd, _num(uas, 6), _num(das, 6)])
-        w.last_pre_t = s_left
 
 
 def _close(w: Win) -> None:
@@ -470,52 +418,8 @@ def _tick5(asset: str, now: float) -> None:
         nw = _next.get(asset)
         if nw is None or nw.start != nxt:
             _prefetch(asset, nxt, now)
-        else:
-            _sample_pre(nw, now)
-
-
-# ----------------------------------------------------------- рынки 4h ----
-
-def _tick4(asset: str, now: float) -> None:
-    start = start4(now)
-    w = _cur4.get(asset)
-    if w is not None and w.start != start:
-        _flush(w)
-        _release(w)
-        _cur4.pop(asset, None)
-        w = None
-    if w is None:
-        end = end4(start)
-
-        async def go():
-            nw = await _fetch(asset, start, LABEL4, end)
-            if nw is None:
-                _retry_at[("w4", asset, start)] = time.time() + (60 if time.time() - start > 300 else 15)
-                return
-            if start4(time.time()) != start:
-                _release(nw)
-                return
-            row = storage.w4_get(asset, start)
-            if row and row.get("strike"):
-                nw.strike = float(row["strike"])
-            storage.w4_upsert(asset, start, slug=nw.slug)
-            _cur4[asset] = nw
-        _maybe(("w4", asset, start), go, 15, now)
-        return
-    _strike(w, now)
-    t_left = w.end - now
-    step = max(1.0, float(settings.REC4H_STEP_SEC))
-    if 0 < t_left <= settings.REC4H_FROM_SEC and w.last_rec_t - t_left >= step - 0.5:
-        bu, _bus, ua, _uas = book_stream.top_of_book(w.up)
-        bd, _bds, da, _das = book_stream.top_of_book(w.down)
-        price, age = chainlink_feed.latest(asset, now)
-        if price is not None and age is not None and age > settings.CHAINLINK_MAX_AGE_SEC:
-            price = None
-        w.path.append([round(t_left, 1), ua, da, _num(price), bu, bd])
-        w.last_rec_t = t_left
-        if now - w.last_flush >= 60:
-            w.last_flush = now
-            _flush(w)
+        elif nxt - now <= SUBSCRIBE_SEC:
+            _watch(nw)
 
 
 # ----------------------------------------------------------------- тик ----
@@ -527,16 +431,11 @@ def tick(now: float | None = None) -> None:
             _tick5(asset, now)
         except Exception as exc:  # noqa: BLE001 — одна монета не должна валить остальные
             log.warning("windows 5m %s: %s", asset, exc)
-    for asset in settings.ASSETS_4H:
-        try:
-            _tick4(asset, now)
-        except Exception as exc:  # noqa: BLE001
-            log.warning("windows 4h %s: %s", asset, exc)
     resolve_pending(now)
 
 
 async def settle(now: float | None = None) -> int:
-    """Официальные исходы закончившихся окон 5m и 4h (Gamma), по несколько за проход."""
+    """Официальные исходы закончившихся окон (Gamma), по несколько за проход."""
     now = time.time() if now is None else now
     n = 0
     for asset, start, slug in storage.windows_unresolved(int(now - SETTLE_LAG_SEC), int(now - SETTLE_MAX_AGE_SEC)):
@@ -553,22 +452,6 @@ async def settle(now: float | None = None) -> int:
     return n
 
 
-async def outcome4(asset: str, start: int, slug: str | None = None) -> str | None:
-    """Официальный исход 4h-окна: из базы, иначе спрашиваем Gamma (и запоминаем)."""
-    row = storage.w4_get(asset, start)
-    if row and row.get("outcome"):
-        return row["outcome"]
-    slug = slug or (row or {}).get("slug") or slug_for(asset, start, LABEL4)
-    try:
-        res = await market_discovery.get_resolution(slug)
-    except Exception:  # noqa: BLE001
-        return None
-    if res in ("UP", "DOWN"):
-        storage.w4_upsert(asset, start, slug=slug, outcome=res)
-        stats["official4"] += 1
-    return res if res in ("UP", "DOWN") else None
-
-
 def trim(now: float | None = None) -> int:
     days = int(settings.REC_KEEP_DAYS)
     if days <= 0:
@@ -581,7 +464,5 @@ def status_line(now: float | None = None) -> str:
     now = time.time() if now is None else now
     c = storage.windows_count(int(now) - 86400)
     cur = sum(1 for a in settings.ASSETS if current(a, now))
-    c4 = [a.upper() for a in settings.ASSETS_4H if current4(a, now)]
-    return (f"🔁 Запись: окон 5m за сутки {c['windows']} (со страйком {c['striked']}, с исходом {c['official']}, "
-            f"со стаканом до открытия {c['pre']}); сейчас рынков 5m {cur}/{len(settings.ASSETS)}, 4h: "
-            + (", ".join(c4) if c4 else "нет"))
+    return (f"🔁 Окна 5m за сутки: {c['windows']} (со страйком {c['striked']}, с исходом {c['official']}); сейчас рынков "
+            f"{cur}/{len(settings.ASSETS)}")

@@ -313,7 +313,7 @@ async def place_buy_order(token_id: str, price_cap: float, amount_usdc: float, t
 
 # ------------------------------------------------- предподписанные ордера ----
 #
-# 🔒 Замку важна каждая доля секунды: хорошие цены в последние секунды окна исчезают из стакана за 1–2 с. Обычный
+# Важна каждая доля секунды: хорошие цены в последние секунды окна исчезают из стакана за 1–2 с. Обычный
 # place_market_order в момент сигнала и подписывает ордер, и отправляет. Здесь подпись делаем заранее (за ~45 с до
 # конца окна, по обоим токенам), а в момент сигнала — только отправка готового ордера.
 # Тип ордера: в официальном SDK (polymarket-client) он зашит в сам подписанный ордер (SignedOrder.order_type = "FAK",
@@ -321,7 +321,7 @@ async def place_buy_order(token_id: str, price_cap: float, amount_usdc: float, t
 # (старые SDK: post_order(order, order_type=GTC по умолчанию)) получилась бы лимитка GTC, висящая в стакане.
 
 class PresignUnsupported(RuntimeError):
-    """SDK не умеет подписать или отправить готовый ордер — 🔒 переходит на обычную отправку."""
+    """SDK не умеет подписать или отправить готовый ордер — переходим на обычную отправку."""
 
 
 POST_METHODS = ("post_order", "post_signed_order", "submit_order", "send_order")
@@ -420,7 +420,7 @@ def _text(exc: BaseException) -> str:
 # ⏸ Биржа на паузе (v3.3.4). По документации Polymarket: перезапуск движка — HTTP 425 («too early», restarting);
 # торговля выключена или «только отмены» — HTTP 503 {"error": "trading is disabled"}; 2 мин после перезапуска — только
 # post-only (HTTP 503, post_only_mode). Новые ордера в это время не слать, повторять позже. Это не ошибка подписи и не
-# ошибка нашего ордера: 15.12 в 17:24 такой ответ выключил предподпись 🔒/🛡 до рестарта.
+# ошибка нашего ордера: 15.12 в 17:24 такой ответ выключил предподпись до рестарта.
 _PAUSE_MARKERS = ("trading is disabled", "trading is currently disabled", "cancel-only", "cancel only", "post_only_mode",
                   "post-only mode", "post only mode", "too early", "restarting", "status_code=425", "status_code=503",
                   "service unavailable")

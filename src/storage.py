@@ -1,32 +1,32 @@
 """
 SQLite-хранилище бота стратегий:
   bot_settings — настройки из Telegram (ключ → значение);
-  windows      — окна 5m всех монет: страйк, путь [секунд до конца, ask UP, ask DOWN, цена Chainlink, ATR, bid UP,
-                 bid DOWN, объём ask UP, объём ask DOWN, объём bid UP, объём bid DOWN], стакан ДО открытия окна
-                 (pre: [секунд до открытия, ask UP, ask DOWN, bid UP, bid DOWN, объём ask UP, объём ask DOWN]) и исходы;
-  windows4h    — окна 4h: страйк, путь за последние 45 мин [секунд до конца, ask UP, ask DOWN, цена, bid UP, bid DOWN]
-                 и исход;
-  trades       — ставки всех стратегий (тестовые и реальные), одна на окно и стратегию; у 👣 ещё вход частями
-                 (plan_rest — сколько $ отложено на «остаток», part2_* — докупленный остаток) и хедж (hedge_* — купленная
-                 другая сторона: $, акций, цена, комиссия, за сколько секунд до конца);
-  follow_signals / follow_his — 👣 След: сигналы «его почерка» из потока сделок и его настоящие сделки из публичной
-                 истории (кто есть кто, задержка истории, какие его сделки бот пропустил);
+  windows      — окна 5m BTC и ETH: страйк, путь [секунд до конца, ask UP, ask DOWN, цена Chainlink, ATR, bid UP,
+                 bid DOWN, объём ask UP, объём ask DOWN, объём bid UP, объём bid DOWN] и исходы (pre — стакан до открытия,
+                 с v3.3.16 не пишется);
+  trades       — ставки всех стратегий (тестовые и реальные), одна на окно и стратегию; hedge_* — купленная другая сторона
+                 (🛡 переворот, 🛑 стоп): $, акций, цена, комиссия, за сколько секунд до конца; plan_rest и part2_* — вход
+                 частями убранного 👣 Следа;
+  follow_his   — сделки кошелька hanbaoji888 из публичной истории (для 🧾 сверки ⛓);
   follow_chain — ⛓ След-блокчейн: его сделки из событий OrderFilled биржи на Polygon (блок, время блока, tx, сторона,
                  цена, размер, за сколько секунд до конца, насколько позже потока биржи пришло — ws_lag, что сделал
                  бот; «🔎 до подключения» — нашла проверка при подключении, «🕳 пропущено подпиской» — нашла сверка;
                  src — кто принёс событие первым: подписка или ⚡ опрос узла);
-  hf_windows   — последние 75 с окон BTC каждые 0.2 с: цены Binance/фьючерсов/Coinbase, Chainlink, стакан и все
-                 сделки рынка (для разбора, откуда берёт данные hanbaoji888);
-  lock_attempts — каждая попытка входа 🔒 Замка, 🛡 Сейфа, ⚡ Импульса и 🏃 Погони (колонка strategy): тест/реально, предподписанный ордер
+  windows4h, hf_windows, follow_signals — от убранных частей (окна 4h, запись концов окон, 👣 След): сами таблицы остаются,
+                 чтобы прошлая версия узнала базу при откате, записи окон стёрты (clean_retired);
+  lock_attempts — каждая попытка входа 🛡 Сейфа, ⚡ Импульса, 🏃 Погони, 🧮 и 🪂 (колонка strategy): тест/реально, предподписанный ордер
                  или обычный, задержка ответа биржи, исполнилось ли и по какой цене, ask через 0.5 и 1 с после сигнала
                  (держится ли цена), у 🛡 — запас Z по Chainlink и по быстрым ценам бирж (z, z_fast).
 В windows ещё k_twap / end_twap — средняя Chainlink за 60 с до старта и за последние 60 с окна (по ним Polymarket
 решает исход).
 """
 from __future__ import annotations
+import json
 import logging
 import os
+import shutil
 import sqlite3
+import tempfile
 import time
 from contextlib import contextmanager
 
@@ -429,18 +429,51 @@ def windows_unresolved(ended_before: int, since_ts: int, limit: int = 40) -> lis
 
 
 def windows_trim(before_ts: int) -> int:
-    """Стереть путь и стакан до открытия у окон старше before_ts (страйк и исходы остаются)."""
+    """Стереть путь у окон старше before_ts (страйк и исходы остаются)."""
     with _conn() as conn:
-        n = conn.execute("UPDATE windows SET path = NULL, pre = NULL WHERE start_ts < ? "
-                         "AND (path IS NOT NULL OR pre IS NOT NULL)", (int(before_ts),)).rowcount
-        n += conn.execute("UPDATE windows4h SET path = NULL WHERE start_ts < ? AND path IS NOT NULL",
-                          (int(before_ts),)).rowcount
-    return n
+        return conn.execute("UPDATE windows SET path = NULL WHERE start_ts < ? AND path IS NOT NULL",
+                            (int(before_ts),)).rowcount
+
+
+CLEANED: tuple | None = None         # (было МБ, стало МБ) — если clean_retired чистила базу при этом запуске
+
+
+def clean_retired() -> tuple | None:
+    """v3.3.16, один раз при запуске: стереть записи, которыми больше никто не пользуется — концы окон BTC каждые 0.2 с,
+    окна 4h, стакан до открытия, путь окон убранных монет — и вернуть место диску. Ставки, настройки, страйки и исходы не
+    трогаем. Не вышло (базу держит прошлая копия бота, мало места) — попробуем при следующем запуске."""
+    global CLEANED
+    if get_setting("migr_clean_1225"):
+        return None
+    before = os.path.getsize(settings.DB_PATH)
+    marks = ", ".join("?" for _ in settings.ASSETS)
+    with _conn() as conn:
+        conn.execute("DELETE FROM hf_windows")
+        conn.execute("UPDATE windows4h SET path = NULL WHERE path IS NOT NULL")
+        conn.execute(f"UPDATE windows SET path = NULL, pre = NULL WHERE asset NOT IN ({marks}) "
+                     "AND (path IS NOT NULL OR pre IS NOT NULL)", list(settings.ASSETS))
+        conn.execute("UPDATE windows SET pre = NULL WHERE pre IS NOT NULL")
+    con = sqlite3.connect(settings.DB_PATH, timeout=30)
+    try:
+        page, total, free = (con.execute(f"PRAGMA {x}").fetchone()[0] for x in ("page_size", "page_count",
+                                                                                "freelist_count"))
+        need = 3 * page * (total - free) + 50_000_000                  # VACUUM пишет копию живых данных и журнал
+        room = min(shutil.disk_usage(d).free for d in (os.path.dirname(settings.DB_PATH) or ".", tempfile.gettempdir()))
+        if free * page > 20_000_000 and room > need:
+            con.execute("VACUUM")
+    finally:
+        con.close()
+    set_setting("migr_clean_1225", 1)
+    after = os.path.getsize(settings.DB_PATH)
+    if before - after > 1_000_000:
+        CLEANED = (before / 1e6, after / 1e6)
+    return CLEANED
 
 
 def windows_export(since_ts: int, until_ts: int | None = None) -> list[tuple]:
-    q = f"SELECT {', '.join(WINDOW_COLUMNS)} FROM windows WHERE start_ts >= ?"
-    args: list = [int(since_ts)]
+    marks = ", ".join("?" for _ in settings.ASSETS)
+    q = f"SELECT {', '.join(WINDOW_COLUMNS)} FROM windows WHERE asset IN ({marks}) AND start_ts >= ?"
+    args: list = [*settings.ASSETS, int(since_ts)]
     if until_ts is not None:
         q += " AND start_ts < ?"
         args.append(int(until_ts))
@@ -457,42 +490,14 @@ def windows_first_ts() -> int | None:
 def windows_count(since_ts: int) -> dict:
     with _conn() as conn:
         row = conn.execute("SELECT COUNT(*), SUM(strike IS NOT NULL), SUM(early_outcome IS NOT NULL), "
-                           "SUM(outcome IS NOT NULL), SUM(pre IS NOT NULL) FROM windows WHERE start_ts >= ?",
-                           (int(since_ts),)).fetchone()
-    keys = ("windows", "striked", "early", "official", "pre")
+                           "SUM(outcome IS NOT NULL) FROM windows WHERE start_ts >= ?", (int(since_ts),)).fetchone()
+    keys = ("windows", "striked", "early", "official")
     return {k: int(v or 0) for k, v in zip(keys, row)}
 
 
 # ------------------------------------------------------------ окна 4h ----
 
-W4_COLUMNS = ["id", "asset", "start_ts", "slug", "strike", "path", "outcome"]
-_W4_FIELDS = set(W4_COLUMNS) - {"id", "asset", "start_ts"}
-
-
-def w4_upsert(asset: str, start_ts: int, **fields) -> None:
-    bad = set(fields) - _W4_FIELDS
-    if bad:
-        raise ValueError(f"неизвестные поля: {bad}")
-    with _conn() as conn:
-        conn.execute("INSERT OR IGNORE INTO windows4h (asset, start_ts) VALUES (?, ?)", (asset, int(start_ts)))
-        if fields:
-            cols = sorted(fields)
-            conn.execute(f"UPDATE windows4h SET {', '.join(f'{c} = ?' for c in cols)} WHERE asset = ? AND start_ts = ?",
-                         [fields[c] for c in cols] + [asset, int(start_ts)])
-
-
-def w4_get(asset: str, start_ts: int) -> dict | None:
-    cols = [c for c in W4_COLUMNS if c != "path"]
-    with _conn() as conn:
-        row = conn.execute(f"SELECT {', '.join(cols)} FROM windows4h WHERE asset = ? AND start_ts = ?",
-                           (asset, int(start_ts))).fetchone()
-    return dict(zip(cols, row)) if row else None
-
-
-def w4_export(since_ts: int) -> list[tuple]:
-    with _conn() as conn:
-        return conn.execute(f"SELECT {', '.join(W4_COLUMNS)} FROM windows4h WHERE start_ts >= ? "
-                            "ORDER BY start_ts, asset", (int(since_ts),)).fetchall()
+W4_COLUMNS = ["id", "asset", "start_ts", "slug", "strike", "path", "outcome"]          # таблица осталась от v3.3.15
 
 
 # ------------------------------------------------------------- ставки ----
@@ -506,7 +511,7 @@ _TRADE_UPDATABLE = {"price", "size_usdc", "shares", "fee_usdc", "note", *TRADE_G
 
 
 def trade_update(trade_id: int, **f) -> None:
-    """Дописать ставку (👣: докупленный остаток, хедж). Только поля из _TRADE_UPDATABLE."""
+    """Дописать ставку (хедж). Только поля из _TRADE_UPDATABLE."""
     bad = set(f) - _TRADE_UPDATABLE
     if bad:
         raise ValueError(f"неизвестные поля: {bad}")
@@ -559,7 +564,7 @@ def trade_settle(trade_id: int, outcome: str, pnl_usdc: float) -> bool:
         return cur.rowcount > 0
 
 
-_GROUP = {"follow": ("follow", "follow15"),     # 👣: ставки окон 5m и 15m — одна стратегия на экране
+_GROUP = {"follow": ("follow", "follow15"),     # 👣 (убрана): ставки окон 5m и 15m — одна стратегия на экране
           "followc": ("followc", "followc15"),  # ⛓ — так же
           "zap": ("zap", "zaph")}               # 🧮: ставка и ➕ докупка
 
@@ -572,13 +577,66 @@ def trades_since(since_ts: int, strategy: str | None = None) -> list[dict]:
     return _rows("ts >= ? ORDER BY ts", [int(since_ts)])
 
 
+# ------------------------------------------------- ⛓ Разгон (v3.3.16) ----
+# Забеги лежат в bot_settings (JSON), а не в новой таблице: с незнакомой таблицей прошлая версия бота приняла бы базу за
+# чужую (foreign_reason) и при откате начала бы с пустой.
+
+ROLL_COLUMNS = ["id", "dry_run", "start_ts", "after_id", "start_usdc", "end_ts", "end_usdc", "peak_usdc", "bets", "result"]
+ROLLS_KEEP = 300
+
+
+def _roll_key(dry_run: bool) -> str:
+    return "rolls_test" if dry_run else "rolls_real"
+
+
+def _rolls_all(dry_run: bool) -> list[dict]:
+    try:
+        got = json.loads(get_setting(_roll_key(dry_run)) or "[]")
+        return [{c: r.get(c) for c in ROLL_COLUMNS} for r in got if isinstance(r, dict)]
+    except (TypeError, ValueError):
+        return []
+
+
+def rolls(dry_run: bool, limit: int = 100) -> list[dict]:
+    """Забеги ⛓ Разгона (тест или реал), новые — первыми."""
+    return _rolls_all(dry_run)[::-1][:limit]
+
+
+def roll_new(dry_run: bool, start_usdc: float, now: int) -> dict:
+    """Новый забег: его ставки — те, что запишутся после этого момента (id больше after_id)."""
+    rows = _rolls_all(dry_run)
+    with _conn() as conn:
+        last = conn.execute("SELECT COALESCE(MAX(id), 0) FROM trades").fetchone()[0]
+    row = dict.fromkeys(ROLL_COLUMNS)
+    row.update(id=(rows[-1]["id"] if rows else 0) + 1, dry_run=int(bool(dry_run)), start_ts=int(now), after_id=int(last),
+               start_usdc=float(start_usdc), peak_usdc=float(start_usdc))
+    set_setting(_roll_key(dry_run), json.dumps((rows + [row])[-ROLLS_KEEP:], ensure_ascii=False))
+    return row
+
+
+def roll_update(dry_run: bool, roll_id: int, **f) -> None:
+    rows = _rolls_all(dry_run)
+    for r in rows:
+        if r["id"] == roll_id:
+            r.update({k: v for k, v in f.items() if k in ROLL_COLUMNS and k != "id"})
+    set_setting(_roll_key(dry_run), json.dumps(rows, ensure_ascii=False))
+
+
+def rolls_export() -> list[tuple]:
+    return [tuple(r[c] for c in ROLL_COLUMNS) for dry in (False, True) for r in _rolls_all(dry)]
+
+
+def trades_after(strategy: str, dry_run: bool, after_id: int) -> list[dict]:
+    return _rows("strategy = ? AND dry_run = ? AND id > ? ORDER BY id", [strategy, int(bool(dry_run)), int(after_id)])
+
+
 def trades_export(since_ts: int) -> list[tuple]:
     with _conn() as conn:
         return conn.execute(f"SELECT {', '.join(TRADE_COLUMNS)} FROM trades WHERE ts >= ? ORDER BY ts",
                             (int(since_ts),)).fetchall()
 
 
-# ------------------------------------------------------ попытки 🔒 ----
+# --------------------------------------------------- попытки входа ----
 
 LOCK_COLUMNS = ["id", "ts", "asset", "start_ts", "try_no", "mode", "path", "side", "t_left", "ask", "cap", "usdc",
                 "k_twap", "f_twap", "price_now", "gap_pct", "flip_pct", "latency_ms", "since_signal_ms", "filled_usdc",
@@ -588,7 +646,7 @@ _LOCK_FIELDS = set(LOCK_COLUMNS) - {"id"}
 
 
 def _strategy_filter(strategy: str | None) -> tuple[str, list]:
-    """Попытки 🔒 Замка старых версий записаны без strategy — считаем их 🔒."""
+    """Без strategy — попытки 🔒 Замка первых версий (сама стратегия убрана в v3.3.16)."""
     if not strategy:
         return "", []
     if strategy == "lock":
@@ -621,7 +679,7 @@ def lock_attempt_update(attempt_id: int, **f) -> None:
 
 def lock_attempts(since_ts: float = 0, mode: str | None = None, until_ts: float | None = None,
                   strategy: str | None = None) -> list[dict]:
-    """Попытки входа (🔒 Замок и 🛡 Сейф — колонка strategy; без strategy — все)."""
+    """Попытки входа (колонка strategy; без strategy — все)."""
     q = f"SELECT {', '.join(LOCK_COLUMNS)} FROM lock_attempts WHERE ts >= ?"
     args: list = [float(since_ts)]
     if until_ts is not None:
@@ -643,7 +701,7 @@ def lock_attempts_export(since_ts: float = 0) -> list[tuple]:
                             (float(since_ts),)).fetchall()
 
 
-# ------------------------------------------------------- 👣 След ----
+# ----------------------------------------------- его сделки (⛓) ----
 
 FSIG_COLUMNS = ["id", "ts", "trade_ts", "asset", "tf", "start_ts", "side", "token_id", "price", "size", "t_left", "leader",
                 "gap_pct", "ask", "action", "trade_id", "confirmed", "his_id"]
@@ -678,34 +736,9 @@ def _update(table: str, allowed: list, row_id: int, f: dict) -> None:
                      [f[c] for c in cols] + [int(row_id)])
 
 
-def fsig_log(**f) -> int:
-    return _insert("follow_signals", FSIG_COLUMNS, f)
-
-
-def fsig_update(row_id: int, **f) -> None:
-    _update("follow_signals", FSIG_COLUMNS, row_id, f)
-
-
-def fsig_rows(since_ts: float = 0, until_ts: float | None = None, where: str = "", args: tuple = ()) -> list[dict]:
-    q = f"SELECT {', '.join(FSIG_COLUMNS)} FROM follow_signals WHERE ts >= ?"
-    a: list = [float(since_ts)]
-    if until_ts is not None:
-        q += " AND ts < ?"
-        a.append(float(until_ts))
-    if where:
-        q += " AND " + where
-        a += list(args)
-    with _conn() as conn:
-        return [dict(zip(FSIG_COLUMNS, r)) for r in conn.execute(q + " ORDER BY ts", a).fetchall()]
-
-
 def fhis_add(**f) -> int | None:
     """Его сделка из публичной истории; уже была — None."""
     return _insert("follow_his", FHIS_COLUMNS, f, ignore=True)
-
-
-def fhis_update(row_id: int, **f) -> None:
-    _update("follow_his", FHIS_COLUMNS, row_id, f)
 
 
 def fhis_rows(since_ts: float = 0, until_ts: float | None = None) -> list[dict]:
@@ -767,13 +800,12 @@ def follow_export(table: str, since_ts: float = 0) -> list[tuple]:
         with _conn() as conn:
             return conn.execute(f"SELECT {', '.join(FCHAIN_COLUMNS)} FROM follow_chain WHERE ts >= ? ORDER BY ts",
                                 (float(since_ts),)).fetchall()
-    cols, tcol = (FSIG_COLUMNS, "ts") if table == "follow_signals" else (FHIS_COLUMNS, "trade_ts")
     with _conn() as conn:
-        return conn.execute(f"SELECT {', '.join(cols)} FROM {table} WHERE {tcol} >= ? ORDER BY {tcol}",
+        return conn.execute(f"SELECT {', '.join(FHIS_COLUMNS)} FROM follow_his WHERE trade_ts >= ? ORDER BY trade_ts",
                             (float(since_ts),)).fetchall()
 
 
-# ------------------------------------------- высокочастотная запись ----
+# ------------------------------------------------- 📡 health.db ----
 
 @contextmanager
 def _hconn():
@@ -806,20 +838,3 @@ def health_export(since_ts: float = 0) -> list[tuple]:
         return conn.execute(f"SELECT {', '.join(HEALTH_COLUMNS)} FROM health WHERE ts >= ? ORDER BY ts, lane",
                             (int(since_ts),)).fetchall()
 
-
-def hf_save(asset: str, tf: str, start_ts: int, path: str, trades: str) -> None:
-    with _conn() as conn:
-        conn.execute("INSERT OR REPLACE INTO hf_windows (asset, tf, start_ts, path, trades) VALUES (?, ?, ?, ?, ?)",
-                     (asset, tf, int(start_ts), path, trades))
-
-
-def hf_rows(since_ts: float = 0) -> list[dict]:
-    with _conn() as conn:
-        rows = conn.execute("SELECT asset, tf, start_ts, path, trades FROM hf_windows WHERE start_ts >= ? "
-                            "ORDER BY start_ts, tf", (int(since_ts),)).fetchall()
-    return [dict(zip(("asset", "tf", "start_ts", "path", "trades"), r)) for r in rows]
-
-
-def hf_count(since_ts: float = 0) -> int:
-    with _conn() as conn:
-        return int(conn.execute("SELECT COUNT(*) FROM hf_windows WHERE start_ts >= ?", (int(since_ts),)).fetchone()[0])

@@ -2,7 +2,7 @@
 Цена бирж в масштабе Chainlink — когда самой цены Chainlink нет (v3.3.13).
 
 Зачем. 21.12.2026 в 16:58:50 UTC Polymarket выключил старую открытую ленту цен (RTDS), а новая (PolyBolt) отдаёт цену
-Chainlink только с личным ключом Chainlink. Без ключа бот остался без страйков и текущей цены — ⚡ 🏃 🔒 🛡 встали.
+Chainlink только с личным ключом Chainlink. Без ключа бот остался без страйков и текущей цены — ⚡ 🏃 🛡 встали.
 
 Что делаем. На каждую целую секунду берём цену Binance (закрытие свечи 1 с, `kline_1s`) и Coinbase (середина
 спроса/предложения) и переводим каждую в масштаб Chainlink: множитель = официальный страйк окна (Gamma, eventMetadata.priceToBeat — это и есть
@@ -25,7 +25,7 @@ Chainlink только с личным ключом Chainlink. Без ключа
 сдвинулась бы.
 
 Сверка. С каждым новым официальным страйком бот сравнивает: на сколько % изменился страйк от окна к окну у Polymarket и у
-нас. Разошлись больше MAX_ERR — по монете не входим, пока следующая сверка не сойдётся. 🔒 и 🛡 на цене бирж входят
+нас. Разошлись больше MAX_ERR — по монете не входим, пока следующая сверка не сойдётся. 🛡 на цене бирж входит
 только при отрыве не меньше SAFE_GAP: ближе к страйку ошибка цены может поменять сторону.
 
 Запуск. Сразу после старта бот догружает последние ~16 минут посекундных цен Binance (REST) и страйки двух последних окон —
@@ -42,7 +42,7 @@ from dataclasses import dataclass, field
 import websockets
 
 from config import settings
-from src import chainlink_feed, gamma, volfeed
+from src import chainlink_feed, fastfeed, gamma, volfeed
 
 log = logging.getLogger("exch_feed")
 
@@ -191,6 +191,8 @@ def on_quote(asset: str, mid: float, rx: float | None = None) -> None:
     s.last_rx = rx
     if mid > 0:
         s.px[asset] = (float(mid), rx)
+        if asset == "btc":
+            fastfeed.put("cb", float(mid))           # быстрая цена BTC для 🛡 (второе подключение к Coinbase не нужно)
 
 
 def parse_binance(raw) -> tuple[str, int, float] | None:
@@ -360,7 +362,7 @@ def names_text(asset: str, prices: dict | None = None) -> str:
 
 
 def _first_seen(asset: str) -> None:
-    """Монета впервые получила цену бирж: порог отрыва для 🔒/🛡 и «жду первую сверку»."""
+    """Монета впервые получила цену бирж: порог отрыва для 🛡 и «жду первую сверку»."""
     chainlink_feed.set_exch_gap(asset, SAFE_GAP.get(asset, DEFAULT_GAP))
     if not _errs.get(asset):
         chainlink_feed.set_distrust(asset, WAIT_CHECK)

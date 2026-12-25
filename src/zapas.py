@@ -38,7 +38,7 @@ log = logging.getLogger("zapas")
 
 ZAP, ZAP2, ADD, DIP, CH4 = "zap", "zap2", "zaph", "dip", "ethc4"
 BETS = (DIP, CH4, ZAP, ZAP2)     # самостоятельные входы (в этом порядке и проверяем)
-ASSETS = ("btc", "eth")           # волатильность посчитана для них; на SOL, XRP, BNB, DOGE, HYPE правило не работает
+ASSETS = ("btc", "eth")           # волатильность посчитана для них
 ADD_AFTER_SEC = 3.0               # ➕ не раньше, чем через столько после первой покупки
 STOP_LAST_SEC = 1.5               # ближе к концу стоп уже не успеет
 STOP_TRIES = 6                    # ордеров подряд…
@@ -113,6 +113,14 @@ def stop_level(p: str) -> float | None:
 
 
 # ------------------------------------------------------------- расчёт ----
+
+def side_margin(asset: str, start: int, end: int, now: float, side: str) -> tuple[float | None, str]:
+    """Запас в сторону side — для фильтра ⚡ (v3.3.16)."""
+    st, why = state(asset, start, end, now)
+    if st is None:
+        return None, why
+    return (st["z"] if side == "UP" else -st["z"]), ""
+
 
 def state(asset: str, start: int, end: int, now: float) -> tuple[dict | None, str]:
     """Прогноз итога и запас прямо сейчас: k — страйк, proj — прогноз итоговой средней, z — запас со знаком (плюс — UP)."""

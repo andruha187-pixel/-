@@ -2,10 +2,10 @@
 Настройки, которые меняются кнопками в Telegram: стартовые значения — из config (переменные окружения), дальше —
 в базе (bot_settings) и переживают рестарт, если база на постоянном томе.
 
-Стратегии — по префиксу: safe (🛡 Сейф 5m), imp (⚡ Импульс 5m), lock (🔒 Замок 5m), follow (👣 След), followc (⛓ След по
-блокчейну), ethv (🎯 Недооценка ETH), ethc (🏃 Погоня: ETH и с v3.3.8 BTC), ethc2 (🏃 Погоня-2, порог ±0.04%, v3.3.10), ethc3
-(🏃 Погоня-3 — по цене Binance прямо сейчас, v3.3.14), ethc4 (🏃 Погоня-4 — по запасу), zap и zap2 (🧮 Запас и 🧮 Запас-2),
-dip (🪂 Просадка) — v3.3.15. ↩️ Откат (reb) и 🕓 Фаворит 4h (f4) убраны: их старые настройки в базе просто не читаются.
+Стратегии — по префиксу: safe (🛡 Сейф), imp (⚡ Импульс), followc (⛓ След по блокчейну), roll (⛓ Разгон — со своим банком,
+v3.3.16), ethc (🏃 Погоня), ethc2 (🏃 Погоня-2, порог ±0.04%), ethc3 (🏃 Погоня-3 — по цене Binance прямо сейчас), ethc4
+(🏃 Погоня-4 — по запасу), zap и zap2 (🧮 Запас и 🧮 Запас-2), dip (🪂 Просадка). Окна 5m, монеты — только BTC и ETH. Убраны
+↩️ reb, 🕓 f4, 🔒 lock, 👣 follow и 🎯 ethv: их старые настройки в базе просто не читаются (кроме follow_skip_* — участок ⏭ у ⛓).
 flip_* — 🛡 Переворот (хедж реальной покупки, исполнившейся намного дешевле сигнала).
 У каждой: вкл/выкл (_on), 🔴 реально (_live, иначе только тест), монеты (_coins), ставка: $ (_stake) или % банка (_pct,
 режим _mode).
@@ -16,7 +16,7 @@ import builtins
 from config import settings
 from src import storage
 
-STRATS = ("safe", "imp", "lock", "follow", "followc", "ethv", "ethc", "ethc2", "ethc3", "ethc4", "zap", "zap2", "dip")
+STRATS = ("safe", "imp", "followc", "roll", "ethc", "ethc2", "ethc3", "ethc4", "zap", "zap2", "dip")
 MARGIN = ("zap", "zap2", "dip", "ethc4")     # 🧮 / 🧮-2 / 🪂 / 🏃-4 (src/zapas.py): одинаковый набор настроек
 PRICE_LIMITS = (0.05, 0.99)
 STAKE_LIMITS = (1.0, 1000.0)
@@ -35,7 +35,7 @@ def _coins_csv(v) -> str:
     return ",".join(sorted(dict.fromkeys(ok), key=lambda a: settings.ASSETS.index(a)))
 
 
-CHASE_ASSETS = ("eth", "btc")       # 🏃: таблицы «обычной» цены есть для ETH и BTC (v3.3.8); 🧮 и 🪂 — тоже только они
+CHASE_ASSETS = ("eth", "btc")       # 🏃, 🧮, 🪂: порядок монет, как был до v3.3.16
 
 
 def _chase_coins(v) -> str:
@@ -43,12 +43,6 @@ def _chase_coins(v) -> str:
     raw = v if isinstance(v, (list, tuple, builtins.set)) else str(v or "").split(",")
     want = {a.strip().lower() for a in raw if a}
     return ",".join(a for a in CHASE_ASSETS if a in want)
-
-
-def _eth_only(v) -> str:
-    """🎯/🏃: таблицы посчитаны по ETH — другие монеты не принимаем (пусто — стратегия ни по чему не ставит)."""
-    raw = v if isinstance(v, (list, tuple, builtins.set)) else str(v or "").split(",")
-    return "eth" if any(a and a.strip().lower() == "eth" for a in raw) else ""
 
 
 def _price(v) -> float:
@@ -80,20 +74,6 @@ def _sec(lo: int, hi: int):
 
 def _range(lo: float, hi: float):
     return lambda v: round(min(hi, max(lo, float(v))), 3)
-
-
-HEDGE_MODES = {"on": ("on", "да", "yes", "1", "true", "вкл", "реально", "real"),
-               "test": ("test", "тест", "dry"),
-               "off": ("off", "нет", "no", "0", "false", "выкл")}
-
-
-def _hedge_mode(v) -> str:
-    """🛡 хедж 👣: off — нет, test — только в тест-ставках, on — и в реальных."""
-    s = str(v).strip().lower()
-    for mode, words in HEDGE_MODES.items():
-        if s in words:
-            return mode
-    raise ValueError(f"режим хеджа: {v}")
 
 
 def parse_zrules(v) -> list[tuple[int, float]]:
@@ -161,40 +141,15 @@ _DEFAULTS = {
                       settings.IMP_STAKE_PCT),
     "imp_from": _sec(10, 295)(max(settings.IMP_FROM_SEC, settings.IMP_TO_SEC)),
     "imp_to": _sec(5, 290)(min(settings.IMP_FROM_SEC, settings.IMP_TO_SEC)),
+    "imp_z": _range(0, 5)(settings.IMP_Z),
     "imp_pmin": _price(min(settings.IMP_MIN_PRICE, settings.IMP_MAX_PRICE)),
     "imp_pmax": _price(max(settings.IMP_MIN_PRICE, settings.IMP_MAX_PRICE)),
     "imp_live_pmax": _price(settings.IMP_LIVE_MAX_PRICE),       # ⚡: потолок цены реальных ставок (тест — до imp_pmax)
     "imp_atr": _nonneg(settings.IMP_MIN_ATR),
     "imp_mom": _nonneg(settings.IMP_MOM_PCT),
     "imp_chase": bool(settings.IMP_CHASE),     # ⚡ 🏃 Догон (v3.3.6): реальный ордер сразу с потолком «💰 Реал до»
-    **_strat_defaults("lock", settings.LOCK_ON, settings.LOCK_LIVE, settings.LOCK_COINS, settings.LOCK_STAKE_USDC,
-                      settings.LOCK_STAKE_PCT),
-    "lock_from": _sec(3, 60)(max(settings.LOCK_FROM_SEC, settings.LOCK_TO_SEC)),
-    "lock_to": _sec(2, 59)(min(settings.LOCK_FROM_SEC, settings.LOCK_TO_SEC)),
-    "lock_pmin": _price(min(settings.LOCK_MIN_PRICE, settings.LOCK_MAX_PRICE)),
-    "lock_pmax": _price(max(settings.LOCK_MIN_PRICE, settings.LOCK_MAX_PRICE)),
-    "lock_gap": _nonneg(settings.LOCK_MIN_GAP_PCT),
-    "lock_tries": _sec(1, 5)(settings.LOCK_MAX_TRIES),
-    **_strat_defaults("follow", settings.FOLLOW_ON, settings.FOLLOW_LIVE, settings.FOLLOW_COINS,
-                      settings.FOLLOW_STAKE_USDC, settings.FOLLOW_STAKE_PCT),
-    "follow_from": _sec(3, 300)(max(settings.FOLLOW_FROM_SEC, settings.FOLLOW_TO_SEC)),
-    "follow_to": _sec(1, 299)(min(settings.FOLLOW_FROM_SEC, settings.FOLLOW_TO_SEC)),
-    "follow_pmin": _price(min(settings.FOLLOW_MIN_PRICE, settings.FOLLOW_MAX_PRICE)),
-    "follow_pmax": _price(max(settings.FOLLOW_MIN_PRICE, settings.FOLLOW_MAX_PRICE)),
-    "follow_sizes": str(settings.FOLLOW_SIZES),
-    "follow_auto": bool(settings.FOLLOW_AUTO),
-    "follow_learned": "",
-    "follow_lead": bool(settings.FOLLOW_NEED_LEADER),
-    "follow_tf": str(settings.FOLLOW_TF),
-    "follow_split": bool(settings.FOLLOW_SPLIT),
-    "follow_split_from": _sec(0, 300)(settings.FOLLOW_SPLIT_FROM_SEC),
-    "follow_split_first": _range(5, 95)(settings.FOLLOW_SPLIT_FIRST_PCT),
-    "follow_split_wait": _range(1, 30)(settings.FOLLOW_SPLIT_WAIT_SEC),
-    "follow_skip_from": _sec(0, 300)(max(settings.FOLLOW_SKIP_FROM_SEC, settings.FOLLOW_SKIP_TO_SEC)),
+    "follow_skip_from": _sec(0, 300)(max(settings.FOLLOW_SKIP_FROM_SEC, settings.FOLLOW_SKIP_TO_SEC)),   # ⏭ участок у ⛓
     "follow_skip_to": _sec(0, 300)(min(settings.FOLLOW_SKIP_FROM_SEC, settings.FOLLOW_SKIP_TO_SEC)),
-    "follow_hedge": _hedge_mode(settings.FOLLOW_HEDGE),
-    "follow_hedge_z": _range(0.1, 3)(settings.FOLLOW_HEDGE_Z),
-    "follow_hedge_max": _range(0.01, 0.5)(settings.FOLLOW_HEDGE_MAX_PRICE),
     **_strat_defaults("followc", settings.FOLLOWC_ON, settings.FOLLOWC_LIVE, settings.FOLLOWC_COINS,
                       settings.FOLLOWC_STAKE_USDC, settings.FOLLOWC_STAKE_PCT),
     "followc_from": _sec(3, 300)(max(settings.FOLLOWC_FROM_SEC, settings.FOLLOWC_TO_SEC)),
@@ -202,18 +157,15 @@ _DEFAULTS = {
     "followc_pmin": _price(min(settings.FOLLOWC_MIN_PRICE, settings.FOLLOWC_MAX_PRICE)),
     "followc_pmax": _price(max(settings.FOLLOWC_MIN_PRICE, settings.FOLLOWC_MAX_PRICE)),
     "followc_lead": bool(settings.FOLLOWC_NEED_LEADER),
-    "followc_skip": bool(settings.FOLLOWC_SKIP),       # ⏭ пропуск 20–35 с у ⛓ (у 👣 — свой, follow_skip_*)
+    "followc_skip": bool(settings.FOLLOWC_SKIP),       # ⏭ пропуск окна, если его первая покупка на участке follow_skip_*
+    # ⛓ Разгон: roll_stake — банк нового забега, roll_pct — сколько % банка в ставку, монеты и условия входа — как у ⛓
+    **_strat_defaults("roll", settings.ROLL_ON, settings.ROLL_LIVE, settings.FOLLOWC_COINS, settings.ROLL_BANK_USDC,
+                      settings.ROLL_PCT),
+    "roll_goal": max(0.0, settings.ROLL_GOAL_USDC), "roll_pmax": _price(settings.ROLL_MAX_PRICE),
     "chain_found": "",                 # ⛓: контракты биржи, которые нашла сверка с историей (не из CHAIN_EXCHANGES)
     "flip_on": bool(settings.FLIP_ON),
     "flip_gap": _range(0.01, 0.5)(settings.FLIP_GAP),
     "flip_pair": _range(1.0, 1.9)(settings.FLIP_MAX_PAIR),
-    **_strat_defaults("ethv", settings.ETHV_ON, settings.ETHV_LIVE, "eth", settings.ETHV_STAKE_USDC,
-                      settings.ETHV_STAKE_PCT),
-    "ethv_from": _sec(7, 60)(max(settings.ETHV_FROM_SEC, settings.ETHV_TO_SEC)),
-    "ethv_to": _sec(6, 59)(min(settings.ETHV_FROM_SEC, settings.ETHV_TO_SEC)),
-    "ethv_pmin": _price(min(settings.ETHV_MIN_PRICE, settings.ETHV_MAX_PRICE)),
-    "ethv_pmax": _price(max(settings.ETHV_MIN_PRICE, settings.ETHV_MAX_PRICE)),
-    "ethv_edge": _range(0.01, 0.5)(settings.ETHV_EDGE),
     **_strat_defaults("ethc", settings.ETHC_ON, settings.ETHC_LIVE, settings.ETHC_COINS, settings.ETHC_STAKE_USDC,
                       settings.ETHC_STAKE_PCT, coins_fn=_chase_coins),
     "ethc_live_coins": _chase_coins(settings.ETHC_LIVE_COINS),   # 🏃: по каким монетам реальные (остальные — тест)
@@ -260,19 +212,12 @@ _CASTERS = {
     "safe_long": _coins_csv, "safe_rules": _zrules_csv, "safe_to": _sec(2, 30), "safe_pmin": _price,
     "safe_pmax": _price, "safe_fast": _bool, "safe_tries": _sec(1, 10),
     "imp_from": _sec(10, 295), "imp_to": _sec(5, 290), "imp_pmin": _price, "imp_pmax": _price, "imp_live_pmax": _price,
-    "imp_atr": _nonneg, "imp_mom": _nonneg, "imp_chase": _bool,
-    "lock_from": _sec(3, 60), "lock_to": _sec(2, 59), "lock_pmin": _price, "lock_pmax": _price, "lock_gap": _nonneg,
-    "lock_tries": _sec(1, 5),
-    "follow_from": _sec(3, 300), "follow_to": _sec(1, 299), "follow_pmin": _price, "follow_pmax": _price,
-    "follow_sizes": str, "follow_lead": _bool, "follow_tf": str, "follow_auto": _bool, "follow_learned": str,
-    "follow_split": _bool, "follow_split_from": _sec(0, 300), "follow_split_first": _range(5, 95),
-    "follow_split_wait": _range(1, 30), "follow_hedge": _hedge_mode, "follow_hedge_z": _range(0.1, 3),
-    "follow_hedge_max": _range(0.01, 0.5), "follow_skip_from": _sec(0, 300), "follow_skip_to": _sec(0, 300),
+    "imp_atr": _nonneg, "imp_mom": _nonneg, "imp_z": _range(0, 5), "imp_chase": _bool,
+    "follow_skip_from": _sec(0, 300), "follow_skip_to": _sec(0, 300),
     "followc_from": _sec(3, 300), "followc_to": _sec(1, 299), "followc_pmin": _price, "followc_pmax": _price,
+    "roll_goal": _range(0, 100000), "roll_pmax": _price,
     "followc_lead": _bool, "followc_skip": _bool, "chain_found": addr_csv, "flip_on": _bool, "flip_gap": _range(0.01, 0.5),
     "flip_pair": _range(1.0, 1.9),
-    "ethv_from": _sec(7, 60), "ethv_to": _sec(6, 59), "ethv_pmin": _price, "ethv_pmax": _price,
-    "ethv_edge": _range(0.01, 0.5),
     "ethc_from": _sec(31, 120), "ethc_to": _sec(30, 119), "ethc_pmax": _price, "ethc_cross": _range(0.01, 0.4),
     "ethc_lag": _range(0.02, 0.5), "ethc_chase": _bool, "ethc_live_coins": _chase_coins,
     "ethc2_from": _sec(31, 120), "ethc2_to": _sec(30, 119), "ethc2_pmax": _price, "ethc2_cross": _range(0.01, 0.4),
@@ -285,18 +230,12 @@ _CASTERS = {
 }
 for _p in STRATS:
     _CASTERS.update({f"{_p}_on": _bool, f"{_p}_live": _bool, f"{_p}_stake": _stake, f"{_p}_mode": _mode,
-                     f"{_p}_pct": _pct, f"{_p}_coins": (_eth_only if _p == "ethv" else _chase_coins
-                                                         if _p.startswith("ethc") or _p in MARGIN else _coins_csv)})
+                     f"{_p}_pct": _pct, f"{_p}_coins": _chase_coins if _p.startswith("ethc") or _p in MARGIN else _coins_csv})
 for _p in MARGIN:
     _CASTERS.update({f"{_p}_from": _sec(6, 290), f"{_p}_to": _sec(3, 289), f"{_p}_pmin": _price, f"{_p}_pmax": _price,
                      f"{_p}_z": _range(0.3, 10), f"{_p}_stop": _bool, f"{_p}_stop_z": _range(-5, 2)})
 
 _state: dict = dict(_DEFAULTS)
-
-
-MIGRATIONS = ("migr_safe_price_1213", "migr_follow_auto_1215", "migr_ethc_btc_1217", "migr_ethc2_1218",
-              "migr_ethc3_1222", "migr_zap_1224")
-OLD_FOLLOW_SIZES = (50.0, 75.0)          # размеры старого списка по умолчанию — он так не ставит (разбор 15.12)
 
 
 def init_from_db() -> None:
@@ -326,17 +265,6 @@ def _migrate(stored: dict) -> None:
             set("safe_pmin", 0.96)
             set("safe_pmax", 0.98)
         storage.set_setting("migr_safe_price_1213", 1)
-    if "migr_follow_auto_1215" not in stored:
-        # 👣: размеры почерка снова «авто» (по его последним сделкам). Разбор 15.12: бот ставил по чужим сделкам на 50
-        # акций / $50 из списка «50,75,80,120» — авто его размеры 80/81/120 и не включило бы. Список без 50/75.
-        set("follow_auto", True)
-        old = _nums(stored.get("follow_sizes"))
-        sizes = [v for v in old if v not in OLD_FOLLOW_SIZES]
-        if not sizes or set_(old) <= {50.0, 75.0, 80.0, 120.0}:      # старый список по умолчанию — новый по умолчанию
-            set("follow_sizes", settings.FOLLOW_SIZES)
-        else:                                                        # свой список — только без 50/75
-            set("follow_sizes", ",".join(f"{v:g}" for v in sizes))
-        storage.set_setting("migr_follow_auto_1215", 1)
     if "migr_ethc_btc_1217" not in stored:
         # 🏃 (v3.3.8): добавить BTC в тест — правило проверено на архиве BTC; реальные по BTC — только если добавить
         # её в «💰 Реал» (ethc_live_coins), по умолчанию там одна ETH
@@ -381,21 +309,6 @@ def _try_set(key: str, value) -> None:
         set(key, value)
     except (TypeError, ValueError):
         pass
-
-
-set_ = builtins.set          # в модуле есть своя функция set(key, value)
-
-
-def _nums(raw) -> list[float]:
-    out = []
-    for part in str(raw or "").replace(";", ",").split(","):
-        try:
-            v = float(part.strip())
-        except ValueError:
-            continue
-        if v > 0:
-            out.append(v)
-    return out
 
 
 def get(key: str):

@@ -1,21 +1,23 @@
 """
-Быстрые цены бирж для разбора hanbaoji888 (и будущего «снайпера»): по архиву стакан Polymarket опережает наш
-Chainlink примерно на 2 с — значит, рынок (и он) смотрит на источник быстрее. Слушаем три публичных потока BTC
-(ключи не нужны) и держим последнюю середину спроса/предложения с двумя временами — биржи и нашего приёма:
-  bin  — Binance спот, btcusdt@bookTicker;
-  binf — Binance фьючерсы (perp), btcusdt@bookTicker;
-  cb   — Coinbase, BTC-USD ticker.
-Пишет их src/hf.py (каждые 0.2 с в конце окон BTC). Поток упал или замолчал — переподключаемся сами.
-v3.3.14: и ETH — bine (Binance спот, ethusdt@bookTicker). По bin и bine входит 🏃 Погоня-3: ей нужна цена прямо сейчас,
-поэтому о каждом изменении сообщаем слушателям (add_listener), а не ждём опроса.
+Быстрые цены: спот Binance прямо сейчас — BTC (bin, btcusdt@bookTicker) и ETH (bine, ethusdt@bookTicker), ключи не нужны. По ним
+входят 🏃 Погоня-3 и всё, что считает запас (🏃 Погоня-4, 🧮, 🪂, ⚡): о каждом изменении сообщаем слушателям (add_listener), а не
+ждём опроса. Поток упал или замолчал — переподключаемся сами.
+
+Для 🛡 Сейфа — быстрая цена BTC в шкале Chainlink (fast_now): середина Binance (bin) и Coinbase (cb) минус их средний разрыв с
+ценой, по которой считается исход, за последние FAST_BASIS_SEC с: они опережают её на 1–2 с. Coinbase отдельно не слушаем: её
+цену передаёт exch_feed (v3.3.16; раньше было второе такое же подключение и поток фьючерсов только для записи).
 """
 from __future__ import annotations
 import asyncio
 import json
 import logging
 import time
+from collections import deque
 
 import websockets
+
+from config import settings
+from src import chainlink_feed
 
 log = logging.getLogger("fastfeed")
 
@@ -23,11 +25,14 @@ _SPOT = ("wss://stream.binance.com:9443", "wss://data-stream.binance.vision")   
 SOURCES = {              # источник -> (адреса по очереди, подписка)
     "bin": (tuple(u + "/ws/btcusdt@bookTicker" for u in _SPOT), None),
     "bine": (tuple(u + "/ws/ethusdt@bookTicker" for u in _SPOT), None),
-    "binf": (("wss://fstream.binance.com/ws/btcusdt@bookTicker",), None),
-    "cb": (("wss://ws-feed.exchange.coinbase.com",),
-           {"type": "subscribe", "product_ids": ["BTC-USD"], "channels": ["ticker"]}),
 }
-SPOT = {"btc": "bin", "eth": "bine"}      # монета -> её спот Binance (🏃 Погоня-3)
+SPOT = {"btc": "bin", "eth": "bine"}      # монета -> её спот Binance
+FAST_SOURCES = ("bin", "cb")              # быстрая цена BTC для 🛡: Binance спот + Coinbase
+FAST_MAX_AGE_MS = 3000
+FAST_BASIS_SEC = 15.0                     # разрыв с Chainlink — среднее за столько с
+FAST_STEP_SEC = 0.2
+FAST_LEAD_SEC = 20.0                      # …и нужен только на участке 🛡: начинаем за столько с до него
+BASIS_MIN_POINTS = 10
 STALE_MS = 5000
 MAX_SPREAD = 0.001                        # спред спота шире 0.1% (обычно 0.00002%) — цену не берём
 STALL_SEC = 15.0                          # поток молчит дольше — соединение мёртвое, открываем заново
@@ -67,25 +72,19 @@ def spot_age(asset: str) -> float | None:
 
 
 def parse(src: str, msg: dict) -> tuple[float, int | None] | None:
-    """(середина, время биржи мс) из сообщения потока или None."""
+    """(середина, время биржи мс) из сообщения Binance bookTicker или None."""
     try:
-        if src in ("bin", "bine", "binf"):
-            b, a = float(msg["b"]), float(msg["a"])
-            if src != "binf" and not 0 <= a - b <= MAX_SPREAD * b:      # пустой верх стакана — середина ничего не значит
-                return None
-            ex = msg.get("E") or msg.get("T")
-            return (a + b) / 2, int(ex) if ex else None
-        if src == "cb" and msg.get("type") == "ticker":
-            b, a = float(msg["best_bid"]), float(msg["best_ask"])
-            ex = None
-            t = msg.get("time")
-            if t:
-                from datetime import datetime
-                ex = int(datetime.fromisoformat(t.replace("Z", "+00:00")).timestamp() * 1000)
-            return (a + b) / 2, ex
+        b, a = float(msg["b"]), float(msg["a"])
+        if not 0 <= a - b <= MAX_SPREAD * b:                 # пустой верх стакана — середина ничего не значит
+            return None
+        ex = msg.get("E") or msg.get("T")
+        return (a + b) / 2, int(ex) if ex else None
     except (KeyError, TypeError, ValueError):
         return None
-    return None
+
+
+def put(src: str, price: float, ex_ms: int | None = None) -> None:
+    last[src] = {"mid": price, "ex_ms": ex_ms, "rx_ms": now_ms()}
 
 
 def on_message(src: str, raw) -> None:
@@ -97,7 +96,7 @@ def on_message(src: str, raw) -> None:
     if got is None:
         return
     m, ex = got
-    last[src] = {"mid": m, "ex_ms": ex, "rx_ms": now_ms()}
+    put(src, m, ex)
     for fn in _listeners:
         try:
             fn(src, m)
@@ -146,8 +145,58 @@ async def _run(src: str) -> None:
         backoff = min(backoff * 2, 20)
 
 
+# ------------------------------------------- быстрая цена BTC для 🛡 ----
+
+_basis: dict[str, deque] = {s: deque() for s in FAST_SOURCES}
+
+
+def reset_basis() -> None:
+    for dq in _basis.values():
+        dq.clear()
+
+
+def sample(now: float) -> None:
+    """Разрыв «биржа − цена исхода» по каждой бирже — чтобы пересчитать быструю цену в ту же шкалу."""
+    cl, age = chainlink_feed.latest("btc", now)
+    fresh = cl is not None and age is not None and age <= settings.LOCK_CL_MAX_AGE_SEC
+    for src in FAST_SOURCES:
+        dq = _basis[src]
+        m = mid(src, FAST_MAX_AGE_MS) if fresh else None
+        if m is not None:
+            dq.append((now, m - float(cl)))
+        while dq and dq[0][0] < now - FAST_BASIS_SEC:
+            dq.popleft()
+
+
+def fast_now(asset: str) -> float | None:
+    """Цена BTC по быстрым биржам в шкале цены исхода (среднее по Binance и Coinbase) или None."""
+    if asset != "btc":
+        return None
+    ests = []
+    for src in FAST_SOURCES:
+        m = mid(src, FAST_MAX_AGE_MS)
+        dq = _basis[src]
+        if m is not None and len(dq) >= BASIS_MIN_POINTS:
+            ests.append(m - sum(d for _t, d in dq) / len(dq))
+    return sum(ests) / len(ests) if ests else None
+
+
+async def _basis_loop() -> None:
+    from src import strategies as S
+    while True:
+        pause = 2.0
+        try:
+            now = time.time()
+            if S.on("safe") and 300 - now % 300 <= S.safe_hi("btc") + FAST_LEAD_SEC:
+                sample(now)
+                pause = FAST_STEP_SEC
+        except Exception as exc:  # noqa: BLE001
+            log.debug("разрыв с Chainlink: %s", exc)
+        await asyncio.sleep(pause)
+
+
 async def run_forever() -> None:
-    await asyncio.gather(*(_run(s) for s in SOURCES))
+    await asyncio.gather(_basis_loop(), *(_run(s) for s in SOURCES))
 
 
 def status_line() -> str:
@@ -155,4 +204,4 @@ def status_line() -> str:
         v = last.get(s)
         age = (now_ms() - v["rx_ms"]) / 1000 if v else None
         return f"{s} {'✅' if age is not None and age < 5 else '❌'}" + (f" {v['mid']:.1f}" if v else "")
-    return ("Быстрые цены BTC: " + ", ".join(part(s) for s in SOURCES if s != "bine") + "; ETH: " + part("bine"))
+    return "Быстрые цены BTC: " + ", ".join(part(s) for s in FAST_SOURCES) + "; ETH: " + part("bine")

@@ -131,24 +131,12 @@ async def _hedge(p: str, *, asset: str, tf: str, row_id: int, opp: str, side: st
                          hedge_fee=fee, hedge_t_left=round(t_left, 2)),
             f"🛡 переворот −{gap * 100:.0f}¢: хедж {_other(side)} {h_sh:.1f} акц. по {h_price:.3f} (${h_usdc:.2f}), "
             f"пара {pair:.2f}, {lat:.0f} мс")
-    _mark_guard(row_id)
     stats["hedged"] += 1
     text = (f"{head}. Купил {_other(side)} {h_sh:.1f} акц. по {h_price:.3f} (${h_usdc:.2f}, {lat:.0f} мс): пара "
             f"{pair:.2f} — исход больше не важен, потеря ≈ ${loss:.2f} вместо до ${price * shares:.2f}.")
     stats["last"] = text
     S._spawn(S.refresh_bank(force=True))
     return text
-
-
-def _mark_guard(row_id: int) -> None:
-    """👣: позиция уже прикрыта — быстрый хедж 👣 (follow_guard) второй раз не покупает."""
-    try:
-        from src import follow_guard
-        for pos in follow_guard.positions():
-            if pos.row_id == row_id:
-                pos.hedged = True
-    except Exception:  # noqa: BLE001
-        pass
 
 
 def line() -> str:

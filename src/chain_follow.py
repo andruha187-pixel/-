@@ -1,12 +1,10 @@
 """
-⛓ След-блокчейн (v3.3, стратегия followc) — те же входы кошелька hanbaoji888 (FOLLOW_WALLET), что у 👣, но без угадывания
-по «почерку»: бот подписан на события его сделок прямо в блокчейне Polygon.
+⛓ След-блокчейн (v3.3, стратегия followc) — повтор входов кошелька hanbaoji888 (FOLLOW_WALLET): бот подписан на события
+его сделок прямо в блокчейне Polygon.
 
-Зачем. Разбор 15.12: публичная история его сделок (data-api) приходит через ~3 мин, поэтому 👣 ставит по «сделкам его
-почерка» в потоке биржи — а 370 из 453 таких сигналов оказались чужими сделками того же размера; 5 раз он сам стоял
-против нас (все 5 — проигрыши, −$189). Когда сделка точно его, 👣 зарабатывал (+$123 на 116 сделках). В блокчейне же его
-сделка видна почти сразу: время сделки в истории (это время блока) отстаёт от потока биржи на 0.6 с в медиане, 95% — до
-1.5 с.
+Зачем. Публичная история его сделок (data-api) приходит через ~3 мин — для входа поздно, а угадывать их по размеру в потоке
+биржи (так работал 👣 След, убран в v3.3.16) — ошибаться: 370 из 453 сигналов были чужими. В блокчейне его сделка видна
+почти сразу: время блока отстаёт от потока биржи на 0.6 с в медиане, 95% — до 1.5 с.
 
 Как. WebSocket к узлу Polygon (POLYGON_WS_URL; по умолчанию публичный без ключа), подписка eth_subscribe("logs") на
 событие OrderFilled бирж Polymarket (CHAIN_EXCHANGES: CTF Exchange V2 и Neg Risk V2 с 28.04.2026, плюс старые V1), где
@@ -14,8 +12,8 @@ maker (второй индексированный параметр) — его 
 сама биржа), и исполнения его лимитных заявок. Событие V2: side (0 — покупка, 1 — продажа), tokenId, makerAmountFilled,
 takerAmountFilled, … (6 знаков); у покупки maker-сумма — его $, taker-сумма — акции.
 
-Ставка. Его покупка токена текущего окна 5m/15m (монеты ⛓; рынки — как у 👣, «🕐 Рынки»), за followc_from–followc_to с до
-конца, его цена в коридоре ⛓, сторона = лидер по формуле (если включено), ⏭ окна пропуска — как у 👣, ask ≤ потолка →
+Ставка. Его покупка токена текущего окна 5m (монеты ⛓; окнами 15m он с 15.12 не торгует), за followc_from–followc_to с до
+конца, его цена в коридоре ⛓, сторона = лидер по формуле (если включено), ⏭ пропуск окна (если включён), ask ≤ потолка →
 та же сторона. Одна ставка на окно. 🧪 тест — по живому стакану; 🔴 — FAK по ≤ потолка (+ 🛡 переворот, src/flip_guard.py).
 
 Каждое его событие — строка follow_chain (📤 файлы): блок, время блока, tx, цена, размер, за сколько секунд до конца, на
@@ -45,6 +43,10 @@ v3.3.2. У пользователя 15.12 подписка за ~1.5 ч не п�
   обновление — раз в CHAIN_RESUB_SEC с новая подписка на том же соединении, старая снимается (узел мог молча «забыть»
      подписку, по которой событий нет по 30–60 мин).
 Сбой разбора одного события больше не рвёт соединение (считается в «ошибок разбора»).
+
+v3.3.16. Реальные ордера ⛓ — готовые: подписываются на подходе к участку (prepare), а не в момент его покупки, как раньше
+(«обычная отправка»). Те же события ведут и ⛓ Разгон (src/roll.py) — отдельную стратегию со своим банком; подключение
+работает, если включена хотя бы одна из двух.
 """
 from __future__ import annotations
 import asyncio
@@ -58,7 +60,7 @@ import httpx
 import websockets
 
 from config import settings
-from src import book_stream, follow, runtime_state, storage
+from src import book_stream, runtime_state, storage, wallet, windows
 from src import strategies as S
 
 log = logging.getLogger("chain")
@@ -87,8 +89,10 @@ SRC_CHECK = "🔎 проверка"
 SRC_AUDIT = "🧾 сверка"
 POLL_BACK = 3                # вход в зону: опрос начинает с head−3 (раньше зоны его сделки нам не нужны)
 POLL_OVERLAP = 3             # каждый опрос повторяет 3 прошлых блока (узел за балансировщиком мог их ещё не знать)
-POLL_MAX_GAP = 40            # пропуск больше N блоков — начать заново с head−3
 SEEN_KEEP = 5000
+PREP_EVERY_SEC = 20.0        # на участке: обновить соединение с биржей и дописать пул готовых ордеров
+PREP_ORDERS = 2              # готовых на каждую сторону (столько же попыток у wallet.send_buy)
+READY_TOL = 0.05             # ставка в % банка успела измениться не больше чем на столько — берём готовый ордер на прежнюю
 
 state: dict = {"connected": False, "since": 0.0, "last_msg": 0.0, "block": None, "block_ts": 0.0, "events": 0,
                "buys": 0, "bets": 0, "reconnects": 0, "error": "", "sub": None, "run_since": 0.0, "check": {},
@@ -105,6 +109,7 @@ _http: dict = {"client": None}               # HTTP-клиент узла (де�
 _poll: dict = {"last": None, "ts": 0.0, "n": 0, "found": 0, "errors": 0, "error": "", "last_error": ""}
 _seen: OrderedDict = OrderedDict()           # (tx, log_index) → [кто принёс первым, когда, второй уже был?]
 _sub_got: set = set()                        # события, которые принесла подписка (хоть и позже опроса)
+_prep: dict = {}                             # (монета, старт) → когда готовились и какие суммы уже подписаны
 
 
 def reset() -> None:
@@ -123,6 +128,7 @@ def reset() -> None:
     _poll.update(last=None, ts=0.0, n=0, found=0, errors=0, error="", last_error="")
     _seen.clear()
     _sub_got.clear()
+    _prep.clear()
 
 
 def _rs(key: str):
@@ -323,14 +329,19 @@ async def block_time(lg: dict) -> float | None:
 
 # ------------------------------------------------- поток биржи (замер) ----
 
+def active() -> bool:
+    """События его сделок нужны ⛓ или ⛓ Разгону (src/roll.py)."""
+    return S.on("followc") or S.on("roll")
+
+
 def on_ws_trade(msg: dict, recv_ms: int | None = None) -> None:
     """Слушатель потока сделок биржи: запоминаем сделки по токенам окон ⛓ — чтобы мерить, насколько позже приходит
-    то же событие из блокчейна."""
-    if not S.on("followc"):
+    то же событие из блокчейна. Только в зоне ставок (v3.3.16): в остальное время окна сделок много, а мерить нечего."""
+    now = time.time()
+    if not in_zone(now) or not active():
         return
     token = str(msg.get("asset_id") or "")
-    now = time.time()
-    if follow.token_info(token, now, "followc") is None:
+    if wallet.token_info(token, now, "followc") is None:
         return
     try:
         price, size = float(msg.get("price")), float(msg.get("size"))
@@ -394,7 +405,7 @@ async def on_log(lg: dict, now: float | None = None, src: str = SRC_SUB) -> int 
                exchange=d["exchange"], role=d["role"], order_side=d["order_side"], token_id=d["token"],
                price=round(d["price"], 4), size=round(d["size"], 4), ws_lag=ws_lag(d["token"], d["size"], now, log_ts(lg)),
                src=src)
-    info = follow.token_info(d["token"], now, "followc")
+    info = wallet.token_info(d["token"], now, "followc")
     if info is None:
         return _save_live(row, action="не окно ⛓ (другая монета или рынок)")
     asset, tf, start, end, side, slug = info
@@ -405,6 +416,12 @@ async def on_log(lg: dict, now: float | None = None, src: str = SRC_SUB) -> int 
     action, tid, leader, ask = _decide(d, info, t_left, now)
     if tid:
         state["bets"] += 1
+    if S.on("roll"):                                       # ⛓ Разгон — после ⛓ и ничего в ней не меняя
+        try:
+            from src import roll
+            roll.on_buy(d, info, t_left, now, leader, ask, S.lock_state(asset, start, end, now)[0])
+        except Exception as exc:  # noqa: BLE001
+            log.warning("⛓ Разгон: %s", exc)
     return _save_live(row, leader=leader or None, ask=ask, action=action, trade_id=tid)
 
 
@@ -439,9 +456,9 @@ def _decide(d: dict, info: tuple, t_left: float, now: float) -> tuple[str, int |
         return f"вне участка ⛓ ({t_left:.0f} с до конца)", None, leader, ask
     if not pmin - 0.011 <= d["price"] <= pmax + 0.005:
         return f"его цена {d['price']:.3f} вне {pmin:.2f}–{pmax:.2f}", None, leader, ask
-    if _rs("followc_skip") and follow.skip_zone(t_left):
+    if _rs("followc_skip") and wallet.skip_zone(t_left):
         _mark(key)
-        return f"{follow.SKIP_MARK} пропуск окна: первая его покупка за {t_left:.0f} с ({follow.skip_text()})", None, \
+        return f"{wallet.SKIP_MARK} пропуск окна: первая его покупка за {t_left:.0f} с ({wallet.skip_text()})", None, \
             leader, ask
     if _rs("followc_lead") and leader and leader != side:
         return "против лидера по формуле", None, leader, ask
@@ -456,6 +473,22 @@ def _decide(d: dict, info: tuple, t_left: float, now: float) -> tuple[str, int |
     return ("ставка" if tid else "ставка: мало объёма"), tid, leader, ask
 
 
+def fits(d: dict, t_left: float, side: str, leader: str) -> str:
+    """Условия ⛓ к его покупке без оглядки на то, включена ли ⛓ и ставила ли уже в этом окне (для ⛓ Разгона): участок, его
+    цена, ⏭ пропуск, лидер. "" — подходит, иначе — почему нет."""
+    pmin, pmax = S.price_range("followc")
+    hi, lo = float(_rs("followc_from")), float(_rs("followc_to"))
+    if not lo - 1e-9 <= t_left <= hi + 1e-9:
+        return "вне участка ⛓"
+    if not pmin - 0.011 <= d["price"] <= pmax + 0.005:
+        return f"его цена вне {pmin:.2f}–{pmax:.2f}"
+    if _rs("followc_skip") and wallet.skip_zone(t_left):
+        return f"{wallet.SKIP_MARK} пропуск окна"
+    if _rs("followc_lead") and leader and leader != side:
+        return "против лидера по формуле"
+    return ""
+
+
 def _mark(key: tuple) -> None:
     _done.add(key)
     if len(_done) > 5000:
@@ -463,13 +496,8 @@ def _mark(key: tuple) -> None:
         _done.add(key)
 
 
-def strat_of(tf: str) -> str:
-    return "followc15" if tf == "15m" else "followc"
-
-
 def _bet(info: tuple, d: dict, ask: float, t_left: float, now: float, leader: str, st: dict | None) -> int | None:
     asset, tf, start, end, side, slug = info
-    p = strat_of(tf)
     token = d["token"]
     cap = round(S.price_range("followc")[1], 2)
     usdc = S.order_usdc("followc", cap)
@@ -477,12 +505,12 @@ def _bet(info: tuple, d: dict, ask: float, t_left: float, now: float, leader: st
     note = (f"⛓ его покупка в блокчейне ({d['role']}): {d['size']:g} акций по {d['price']:.3f} за {t_left:.1f} с до "
             f"конца" + (f", позже потока биржи на {lag:.1f} с" if lag is not None else "")
             + f"; лидер по формуле {leader or '?'}")
-    base = dict(ts=int(now), strategy=p, asset=asset, tf=tf, start_ts=start, end_ts=end, slug=slug, side=side,
+    base = dict(ts=int(now), strategy="followc", asset=asset, tf=tf, start_ts=start, end_ts=end, slug=slug, side=side,
                 token_id=token, t_left=round(t_left, 2), price_now=st["price_now"] if st else None,
                 strike=round(st["k"], 8) if st else None, dist_pct=round(st["gap_pct"], 5) if st else None,
                 dist_atr=None, mom_pct=None, ask=ask)
-    if S.live("followc") and not storage.trade_exists(p, asset, start, dry_run=False) and S.live_blocked(now) is None:
-        S._spawn(_live(base, token, cap, usdc, note, follow.opposite(token, now, "followc")))
+    if S.live("followc") and not storage.trade_exists("followc", asset, start, dry_run=False) and S.live_blocked(now) is None:
+        S._spawn(_live(base, token, cap, ready_sum(asset, start, cap, usdc), note, wallet.opposite(token, now, "followc")))
     price, spent = S.dry_fill(token, cap, usdc)
     if price is None or spent < S.MIN_TRADE_USDC:
         return None
@@ -492,10 +520,10 @@ def _bet(info: tuple, d: dict, ask: float, t_left: float, now: float, leader: st
 
 
 async def _live(base: dict, token: str, cap: float, usdc: float, note: str, opp: str | None) -> None:
-    """Реальная покупка ⛓: FAK по ≤ потолка (готовым ордером, если такой подписан для 👣 на ту же сумму, иначе обычной
+    """Реальная покупка ⛓: FAK по ≤ потолка (готовым ордером — его подписывает prepare на подходе к участку, иначе обычной
     отправкой), до 2 попыток; купилось — 🛡 проверка переворота."""
     t0 = time.monotonic()
-    got, last, paths = await follow.send_buy(token, cap, usdc, base["asset"])
+    got, last, paths = await wallet.send_buy(token, cap, usdc, base["asset"], p="followc")
     lat = (time.monotonic() - t0) * 1000
     how = "готовый ордер" if paths and paths[-1] == "presigned" else "обычная отправка"
     if not got:
@@ -508,7 +536,7 @@ async def _live(base: dict, token: str, cap: float, usdc: float, note: str, opp:
     tid = storage.trade_log(**base, price=price, size_usdc=round(spent, 2), shares=round(shares, 4), fee_usdc=fee,
                             dry_run=0, status=status or "matched", order_id=oid,
                             note=(f"{lat:.0f} мс, {how}; " + note)[:300])
-    flip = await follow.flip_check("followc", base, tid, token, opp, spent, shares)
+    flip = await wallet.flip_check("followc", base, tid, token, opp, spent, shares)
     S._spawn(S.refresh_bank(force=True))
     await S.notify(f"✅ ⛓ След-блокчейн {base['asset'].upper()} {base['tf']}: {base['side']} ${spent:.2f} по "
                    f"{price:.3f} за {base['t_left']:.0f} с до конца ({lat:.0f} мс)")
@@ -520,7 +548,7 @@ async def _live(base: dict, token: str, cap: float, usdc: float, note: str, opp:
 
 def past_info(token: str, ts: float) -> tuple | None:
     """(монета, tf, старт, конец, сторона) прошлого события: текущее окно ⛓ или его сделка с этим токеном из истории."""
-    info = follow.token_info(token, ts, "followc")
+    info = wallet.token_info(token, ts, "followc")
     if info is not None:
         return info[:5]
     h = storage.fhis_by_token(token)
@@ -678,7 +706,7 @@ async def audit_loop() -> None:
     while True:
         every = int(settings.CHAIN_AUDIT_SEC)
         await asyncio.sleep(max(30, every) if every > 0 else 3600)
-        if every <= 0 or not S.on("followc") or not state["run_since"]:
+        if every <= 0 or not active() or not state["run_since"]:
             continue
         try:
             await audit()
@@ -690,7 +718,7 @@ async def audit_loop() -> None:
 # ------------------------------------------------- ⚡ опрос (страховка) ----
 
 def zone() -> tuple[float, float]:
-    """Зона ставок ⛓ в секундах до конца 5-минутного окна (у 15m конец совпадает): [followc_to−1, followc_from+10]."""
+    """Зона ставок ⛓ в секундах до конца 5-минутного окна: [followc_to−1, followc_from+10]."""
     return float(_rs("followc_to")) - 1.0, float(_rs("followc_from")) + 10.0
 
 
@@ -706,6 +734,63 @@ def zone_wait(now: float) -> float:
     if t_left > hi:
         return t_left - hi
     return t_left + 300 - hi if t_left < lo else 0.0
+
+
+def _live_sums(now: float) -> dict[str, tuple[float, float]]:
+    """{стратегия: (потолок, USDC)} реальных ⛓ и ⛓ Разгона на ближайшее окно."""
+    from src import roll
+    out = {}
+    if S.on("followc") and S.live("followc") and S.live_blocked(now) is None:
+        cap = round(S.price_range("followc")[1], 2)
+        out["followc"] = (cap, S.order_usdc("followc", cap))
+    if S.on("roll") and S.live("roll") and not roll.blocked():
+        st = roll.state(False)
+        usdc = roll.order_usdc(st, False) if st and not st["open"] else 0.0
+        if usdc > 0:
+            out["roll"] = (roll.cap(), usdc)
+    return out
+
+
+def ready_sum(asset: str, start: int, cap: float, usdc: float) -> float:
+    """Сумма реальной ⛓: если на это окно уже подписаны ордера почти на столько же (±READY_TOL) — их сумма. Ставка в % банка
+    меняется от каждой ставки других стратегий, а готовый ордер подходит только на ту сумму, на которую подписан."""
+    c, v = ((_prep.get((asset, start)) or {}).get("sums") or {}).get("followc") or (None, 0.0)
+    return v if c == cap and abs(v - usdc) <= READY_TOL * usdc + 1e-9 else usdc
+
+
+def prepare(now: float) -> int:
+    """v3.3.16: на подходе к участку ⛓ (за 10 с до него) подписать ордера реальных ⛓ и ⛓ Разгона по обоим токенам окна — в
+    момент его покупки готовый только отправляется — и держать соединение с биржей тёплым (раз в PREP_EVERY_SEC). Сумма
+    успела смениться (у Разгона пришёл итог прошлой ставки) — подписать и новую. → сколько сумм отдали на подпись."""
+    from src import presign
+    n = 0
+    for asset in S.coins("followc"):
+        w = windows.current(asset, now)
+        if w is None:
+            continue
+        got = _prep.get((asset, w.start))
+        if got and now - got["ts"] < PREP_EVERY_SEC:
+            continue
+        if got is None:
+            if len(_prep) > 500:
+                _prep.clear()
+            got = _prep[(asset, w.start)] = {"ts": now, "signed": set(), "sums": {}}
+        got["ts"] = now
+        sums = _live_sums(now)
+        if not sums:
+            continue
+        S._spawn(S._warm(w.up))
+        if not (settings.FOLLOW_PRESIGN and presign.status["enabled"]):
+            continue
+        for p, item in sums.items():
+            if p == "followc":
+                item = (item[0], ready_sum(asset, w.start, *item))        # сдвинулась чуть-чуть — новые не подписываем
+            got["sums"][p] = item
+            if item not in got["signed"]:
+                got["signed"].add(item)
+                n += 1
+                S._spawn(S._presign_job([w.up, w.down], item[0], item[1], PREP_ORDERS, w.end))
+    return n
 
 
 async def poll_once(now: float | None = None) -> int:
@@ -737,7 +822,7 @@ async def poll_loop() -> None:
     while True:
         every = float(settings.CHAIN_POLL_SEC)
         now = time.time()
-        if every <= 0 or not S.on("followc") or not (settings.POLYGON_WS_URL or settings.POLYGON_RPC_URL):
+        if every <= 0 or not active() or not (settings.POLYGON_WS_URL or settings.POLYGON_RPC_URL):
             _poll["last"] = None
             await asyncio.sleep(5)
             continue
@@ -745,6 +830,10 @@ async def poll_loop() -> None:
             _poll["last"] = None
             await asyncio.sleep(min(5.0, max(0.2, zone_wait(now))))
             continue
+        try:
+            prepare(now)
+        except Exception as exc:  # noqa: BLE001
+            log.debug("⛓ подготовка: %s", exc)
         try:
             await poll_once(now)
         except Exception as exc:  # noqa: BLE001
@@ -873,7 +962,7 @@ async def _ws_loop() -> None:
     backoff = 1.0
     while True:
         url = settings.POLYGON_WS_URL
-        if not S.on("followc") or not url:
+        if not active() or not url:
             state["connected"] = False
             await asyncio.sleep(5)
             continue
@@ -893,7 +982,7 @@ async def _ws_loop() -> None:
                 try:
                     async for raw in ws:
                         await handle_message(raw)
-                        if not S.on("followc"):
+                        if not active():
                             break
                 finally:
                     hb.cancel()
@@ -926,7 +1015,7 @@ def _ago(ts: float, now: float) -> str:
 def status_line(now: float | None = None) -> str:
     now = time.time() if now is None else now
     url = mask_url(settings.POLYGON_WS_URL)
-    if not S.on("followc"):
+    if not active():
         return f"⛓ Узел Polygon: {url} — ⛓ выключена, не подключаюсь"
     if state["connected"]:
         blk = (f", блок {state['block']} ({now - state['block_ts']:.0f} с назад)" if state["block"] else "")
@@ -1008,7 +1097,7 @@ def audit_line(now: float | None = None) -> str | None:
             if state["run_since"] else None
     head = f"🧾 Сверка с историей ({_ago(a['ts'], now)})"
     if not a["his"]:
-        err = follow.api.get("error") or ""
+        err = wallet.api.get("error") or ""
         return f"{head}: " + (f"история сделок не грузится — {err}" if err else
                               "его сделок в истории с подключения пока нет")
     caught = f"поймано живьём {a['caught']}"
@@ -1033,7 +1122,7 @@ def why_group(action: str) -> str:
     a = str(action or "")
     for start, name in (("его цена", "его цена вне диапазона"), ("вне участка", "вне участка по времени"),
                         ("нет продавца", "нет продавца по нашей цене"), ("рынок ушёл", "рынок ушёл ниже диапазона"),
-                        (follow.SKIP_MARK, "⏭ пропуск окна"), ("ставка:", "мало объёма")):
+                        (wallet.SKIP_MARK, "⏭ пропуск окна"), ("ставка:", "мало объёма")):
         if a.startswith(start):
             return name
     return a.split(" (")[0].split(":")[0]
